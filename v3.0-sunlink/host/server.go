@@ -392,6 +392,9 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		return conn.WriteMessage(websocket.BinaryMessage, b)
 	}
 
+	// Automatically wake laptop display whenever a remote desktop session connects
+	ExecutePowerAction("wake_display")
+
 	_ = safeWriteJSON(map[string]any{"type": "monitors", "monitors": ListMonitors(true)})
 
 	var cfgMu sync.Mutex

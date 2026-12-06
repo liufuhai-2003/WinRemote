@@ -2,6 +2,7 @@ package com.winremote.app
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Build
 import android.view.Surface
 
 /**
@@ -45,6 +46,12 @@ class H264Decoder(private val onDecoded: () -> Unit) {
                 try {
                     val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
                     fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, w * h)
+                    // Enable Qualcomm/Android zero-reorder low-latency hardware decoding!
+                    fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
                     val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
                     mc.configure(fmt, surf, null, 0)
                     mc.start()

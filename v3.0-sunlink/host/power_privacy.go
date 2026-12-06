@@ -160,9 +160,10 @@ func ExecutePowerAction(action string) {
 		// Turn off display backlight without sleeping the OS
 		procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
 	case "wake_display":
-		// Wake display backlight immediately so user can see and input password/control
+		// Wake display backlight reliably via execution state + monitor power on + harmless Shift key-up + mouse nudge
 		procSetThreadExecSt.Call(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
 		procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, ^uintptr(0)) // -1
+		SendKey("shift", "up")
 		MoveMouseRel(1, 0)
 		MoveMouseRel(-1, 0)
 	}

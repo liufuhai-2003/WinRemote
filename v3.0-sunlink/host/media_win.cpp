@@ -51,6 +51,12 @@ static const GUID SL_MF_MT_MPEG2_PROFILE =
     {0xad76a80b, 0x2d5c, 0x4e0b, {0x84, 0xfd, 0x64, 0x6c, 0x22, 0xb9, 0x41, 0x71}};
 static const GUID SL_CODECAPI_AVEncCommonLowLatency =
     {0x9d3ecd55, 0x89e8, 0x490a, {0x97, 0x0a, 0x0c, 0x95, 0x48, 0xd5, 0xa5, 0x6e}};
+static const GUID SL_CODECAPI_AVEncCommonRateControlMode =
+    {0x1c0608e9, 0x370c, 0x4710, {0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23}};
+static const GUID SL_CODECAPI_AVEncCommonQualityVsSpeed =
+    {0x98332df8, 0x03cd, 0x476b, {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};
+static const GUID SL_CODECAPI_AVEncMPVDefaultBPictureCount =
+    {0x8d390aac, 0xdc5c, 0x4200, {0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2}};
 static const GUID SL_CODECAPI_AVEncMPVGOPSize =
     {0x95f31b26, 0x95a4, 0x41aa, {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}};
 static const GUID SL_CODECAPI_AVEncVideoForceKeyFrame =
@@ -164,13 +170,31 @@ H264EncoderCtx* h264_create(int width, int height, int fps, int bitrate_bps) {
         return nullptr;
     }
 
-    // Configure low-latency zero-B-frame encoding
+    // Configure ultra-low-latency zero-B-frame CBR encoding (minimizes encoder buffering)
     if (SUCCEEDED(ctx->mft->QueryInterface(SL_IID_ICodecAPI, reinterpret_cast<void**>(&ctx->codecApi))) && ctx->codecApi) {
         VARIANT vLow;
         VariantInit(&vLow);
         vLow.vt = VT_BOOL;
         vLow.boolVal = VARIANT_TRUE;
         ctx->codecApi->SetValue(&SL_CODECAPI_AVEncCommonLowLatency, &vLow);
+
+        VARIANT vBFrames;
+        VariantInit(&vBFrames);
+        vBFrames.vt = VT_UI4;
+        vBFrames.ulVal = 0; // Zero B-frames -> zero reorder latency!
+        ctx->codecApi->SetValue(&SL_CODECAPI_AVEncMPVDefaultBPictureCount, &vBFrames);
+
+        VARIANT vSpeed;
+        VariantInit(&vSpeed);
+        vSpeed.vt = VT_UI4;
+        vSpeed.ulVal = 0; // Maximum encode speed, minimum delay
+        ctx->codecApi->SetValue(&SL_CODECAPI_AVEncCommonQualityVsSpeed, &vSpeed);
+
+        VARIANT vCbr;
+        VariantInit(&vCbr);
+        vCbr.vt = VT_UI4;
+        vCbr.ulVal = 0; // eAVEncCommonRateControlMode_CBR = 0
+        ctx->codecApi->SetValue(&SL_CODECAPI_AVEncCommonRateControlMode, &vCbr);
 
         VARIANT vGop;
         VariantInit(&vGop);
