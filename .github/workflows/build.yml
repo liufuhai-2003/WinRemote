@@ -60,7 +60,7 @@ jobs:
         shell: pwsh
         run: |
           $env:CGO_ENABLED = "0"
-          go run github.com/akavel/rsrc@v0.10.2 -ico icon.ico -id 1 -o rsrc.syso
+          go run github.com/tc-hib/go-winres@v0.3.1 simply --icon icon.ico
           go mod tidy
           go build -trimpath -ldflags="-s -w -H=windowsgui" -o SunLink-Host.exe .
 
