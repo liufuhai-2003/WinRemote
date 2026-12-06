@@ -1,4 +1,4 @@
-name: Build Fullsun SunLink v2.2
+name: Build Fullsun SunLink v3.0
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   organize-repo:
-    name: Organize v1.1-web and v2.2-sunlink Folders
+    name: Organize v1.1-web and v3.0-sunlink Folders
     runs-on: ubuntu-latest
     outputs:
       ready: ${{ steps.check.outputs.ready }}
@@ -24,23 +24,23 @@ jobs:
         id: check
         run: |
           if [ -f repo-tree.zip ]; then
-            rm -rf v1 v2 v1.1-web v2.2-sunlink WinRemote-v1.1.zip
+            rm -rf v1 v2 v1.1-web v2.2-sunlink v3.0-sunlink WinRemote-v1.1.zip
             unzip -o repo-tree.zip
             rm -f repo-tree.zip
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
-            git commit -m "Release Fullsun SunLink v2.2 (parallel v1.1-web/ and v2.2-sunlink/)" || true
+            git commit -m "Release Fullsun SunLink v3.0 (parallel v1.1-web/ and v3.0-sunlink/)" || true
             git push origin main
           fi
-          if [ -d v2.2-sunlink ]; then
+          if [ -d v3.0-sunlink ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
   build-windows-host:
-    name: Build SunLink-Host.exe (Windows)
+    name: Build SunLink-Host.exe (Windows H.264 + WASAPI)
     needs: [organize-repo]
     if: needs.organize-repo.outputs.ready == 'true'
     runs-on: windows-latest
@@ -56,22 +56,23 @@ jobs:
           go-version: '1.23'
 
       - name: Embed icon and build SunLink-Host.exe
-        working-directory: v2.2-sunlink/host
+        working-directory: v3.0-sunlink/host
         shell: pwsh
         run: |
-          $env:CGO_ENABLED = "0"
+          $env:PATH = "C:\msys64\mingw64\bin;" + $env:PATH
+          $env:CGO_ENABLED = "1"
           go run github.com/tc-hib/go-winres@v0.3.1 simply --icon icon.ico
           go mod tidy
-          go build -trimpath -ldflags="-s -w -H=windowsgui" -o SunLink-Host.exe .
+          go build -trimpath -ldflags="-s -w -H=windowsgui -extldflags '-static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic'" -o SunLink-Host.exe .
 
       - name: Upload SunLink-Host.exe
         uses: actions/upload-artifact@v4
         with:
           name: SunLink-Host-Windows
-          path: v2.2-sunlink/host/SunLink-Host.exe
+          path: v3.0-sunlink/host/SunLink-Host.exe
 
   build-android-app:
-    name: Build SunLink.apk (Android & Tablet)
+    name: Build SunLink.apk (Android MediaCodec H.264)
     needs: [organize-repo]
     if: needs.organize-repo.outputs.ready == 'true'
     runs-on: ubuntu-latest
@@ -93,7 +94,7 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build SunLink.apk
-        working-directory: v2.2-sunlink/android
+        working-directory: v3.0-sunlink/android
         run: |
           gradle assembleRelease --no-daemon
           cp app/build/outputs/apk/release/*.apk SunLink.apk
@@ -102,10 +103,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: SunLink-Android-APK
-          path: v2.2-sunlink/android/SunLink.apk
+          path: v3.0-sunlink/android/SunLink.apk
 
   publish-release:
-    name: Publish Fullsun SunLink v2.2.0 Release
+    name: Publish Fullsun SunLink v3.0.0 Release
     needs: [build-windows-host, build-android-app]
     runs-on: ubuntu-latest
     steps:
@@ -119,15 +120,15 @@ jobs:
         with:
           name: SunLink-Android-APK
 
-      - name: Create or Update v2.2.0 Release
+      - name: Create or Update v3.0.0 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.2.0
-          name: Fullsun SunLink v2.2 (晴连 · 极简托盘 .exe + 原生安卓/平板 .apk)
+          tag_name: v3.0.0
+          name: Fullsun SunLink v3.0 (H.264 视频流 · 远程音频 · 防窥黑屏 · 电脑控电脑)
           body: |
-            ## ☀️ Fullsun SunLink (晴连) v2.2 安装包下载
-            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 双击运行（自带 Fullsun 金阳专属图标，右下角系统托盘常驻，空闲内存约 8~15 MB）。
-            - **安卓手机 / 平板主控端**：下载 `SunLink.apk` 安装即可（支持单行紧凑顶栏、沉浸式全屏、单/双光标切换、平板外接键盘中文输入与实体 Esc 退出截图）。
+            ## ☀️ Fullsun SunLink (晴连) v3.0 安装包下载
+            - **Windows 电脑端**：下载 `SunLink-Host.exe` 双击运行（Media Foundation H.264 编码 + WASAPI 按需音频 + WDA 防窥黑屏 + 内置电脑控电脑控制台，空闲内存仅 ~12~18 MB）。
+            - **安卓手机 / 平板端**：下载 `SunLink.apk` 安装即可（MediaCodec H.264 硬件解码 + AudioTrack 远程音频 + 同步熄屏与唤醒 + 电源快捷指令）。
           files: |
             SunLink-Host.exe
             SunLink.apk
