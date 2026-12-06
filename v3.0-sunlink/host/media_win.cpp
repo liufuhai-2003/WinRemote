@@ -6,7 +6,6 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <mferror.h>
-#include <codecapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <vector>
@@ -14,6 +13,17 @@
 #include <cmath>
 
 #include "media_win.h"
+
+// Exact Microsoft ICodecAPI COM vtable layout (avoids MinGW-w64 header omission)
+struct SL_ICodecAPI : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE IsSupported(const GUID* Api) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsModifiable(const GUID* Api) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetParameterRange(const GUID* Api, VARIANT* ValueMin, VARIANT* ValueMax, VARIANT* SteppingDelta) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetParameterValues(const GUID* Api, VARIANT** Values, ULONG* ValuesCount) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDefaultValue(const GUID* Api, VARIANT* Value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetValue(const GUID* Api, VARIANT* Value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetValue(const GUID* Api, VARIANT* Value) = 0;
+};
 
 // Explicit standard Microsoft GUIDs so MinGW-w64 links cleanly across all versions
 static const GUID SL_CLSID_CMSH264EncoderMFT =
@@ -78,7 +88,7 @@ struct H264EncoderCtx {
     bool mfStarted = false;
     bool comInited = false;
     IMFTransform* mft = nullptr;
-    ICodecAPI* codecApi = nullptr;
+    SL_ICodecAPI* codecApi = nullptr;
     IMFSample* inSample = nullptr;
     IMFMediaBuffer* inBuffer = nullptr;
     IMFSample* outSample = nullptr;
