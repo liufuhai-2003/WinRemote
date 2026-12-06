@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -16,6 +17,9 @@ import (
 
 	"github.com/gorilla/websocket"
 )
+
+//go:embed web/index.html
+var embeddedWebConsole []byte
 
 var wsUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
@@ -73,6 +77,7 @@ func (s *Server) Shutdown() {
 	s.termMu.Unlock()
 
 	s.auth.CloseAll()
+	SetPrivacyScreen(false)
 	ReleaseAllInputs()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -132,7 +137,8 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WinRemote v2 Host</title></head><body style="background:#0f172a;color:#e2e8f0;font-family:sans-serif;padding:28px;text-align:center;"><h2>WinRemote v2.0 电脑被控端运行中</h2><p>请使用 <b>WinRemote 安卓 / 平板 App</b> 添加此地址进行高速增量远程控制。</p></body></html>`))
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(embeddedWebConsole)
 }
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
@@ -141,9 +147,9 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"hostname":         host,
 		"os":               "Windows",
 		"version":          AppVersion,
-		"protocol_version": 2,
+		"protocol_version": 3,
 		"is_admin":         isRunningAsAdmin(),
-		"capabilities":     []string{"desktop_tiles", "files", "terminal", "clipboard", "trust_auth"},
+		"capabilities":     []string{"h264", "desktop_tiles", "audio", "privacy_screen", "power", "files", "terminal", "clipboard", "trust_auth"},
 	})
 }
 
@@ -366,6 +372,7 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 	s.auth.RegisterConn(sess.SessionToken, conn)
 	defer func() {
 		s.auth.UnregisterConn(sess.SessionToken, conn)
+		SetPrivacyScreen(false)
 		ReleaseAllInputs()
 		_ = conn.Close()
 		debug.FreeOSMemory()
@@ -389,11 +396,14 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 
 	var cfgMu sync.Mutex
 	monitorID := 0
-	scale := 0.75
-	quality := 60
-	fps := 24
+	scale := 0.80
+	quality := 65
+	fps := 28
+	bitrateKbps := 1800
+	codec := "h264"
 	paused := false
 	forceFull := true
+	audioEnabled := false
 
 	// 2-frame sliding window pipeline: cuts RTT stall latency in half without bufferbloat
 	ackCh := make(chan struct{}, 2)
@@ -401,7 +411,7 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 	ackCh <- struct{}{}
 	stopCh := make(chan struct{})
 
-	// Fast 40Hz cursor stream goroutine (5-byte packets, zero JPEG overhead!)
+	// Fast 40Hz cursor stream goroutine (5-byte packets, zero video overhead!)
 	go func() {
 		var lastCX, lastCY int32 = -99999, -99999
 		ticker := time.NewTicker(25 * time.Millisecond)
@@ -426,11 +436,60 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Streaming goroutine
+	// On-demand WASAPI audio goroutine (0 MB RAM when audioEnabled == false!)
+	go func() {
+		var audioCap *AudioCapturer
+		defer func() {
+			if audioCap != nil {
+				audioCap.Close()
+			}
+		}()
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				cfgMu.Lock()
+				en := audioEnabled && !paused
+				cfgMu.Unlock()
+				if !en {
+					if audioCap != nil {
+						audioCap.Close()
+						audioCap = nil
+					}
+					continue
+				}
+				if audioCap == nil {
+					ac, err := NewAudioCapturer()
+					if err != nil {
+						time.Sleep(500 * time.Millisecond)
+						continue
+					}
+					audioCap = ac
+				}
+				if pkt := audioCap.ReadPacket(); pkt != nil {
+					if err := safeWriteBin(pkt); err != nil {
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	// Streaming goroutine (Media Foundation H.264 with seamless dirty-tile JPEG fallback)
 	go func() {
 		cap := NewScreenCapturer()
 		defer cap.Release()
+		var h264Enc *H264Encoder
+		defer func() {
+			if h264Enc != nil {
+				h264Enc.Close()
+			}
+		}()
 		lastPing := time.Now()
+		h264Failed := false
 
 		for {
 			select {
@@ -440,7 +499,7 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			}
 
 			cfgMu.Lock()
-			mID, sc, q, f, p, ff := monitorID, scale, quality, fps, paused, forceFull
+			mID, sc, q, f, br, cod, p, ff := monitorID, scale, quality, fps, bitrateKbps, codec, paused, forceFull
 			forceFull = false
 			cfgMu.Unlock()
 
@@ -456,10 +515,46 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			}
 
 			t0 := time.Now()
-			pkt, err := cap.CaptureDelta(mID, sc, q, ff)
-			if err != nil {
-				time.Sleep(250 * time.Millisecond)
-				continue
+			var pkt []byte
+			var err error
+
+			if cod == "h264" && !h264Failed {
+				bgra, outW, outH, capErr := cap.CaptureScaledBGRA(mID, sc)
+				if capErr != nil {
+					time.Sleep(200 * time.Millisecond)
+					continue
+				}
+				if h264Enc == nil || h264Enc.width != outW || h264Enc.height != outH || h264Enc.fps != f || h264Enc.kbps != br {
+					if h264Enc != nil {
+						h264Enc.Close()
+						h264Enc = nil
+					}
+					enc, encErr := NewH264Encoder(outW, outH, f, br)
+					if encErr != nil {
+						h264Failed = true
+					} else {
+						h264Enc = enc
+						ff = true
+					}
+				}
+				if h264Enc != nil {
+					pkt, err = h264Enc.EncodeBGRA(bgra, ff)
+					if err != nil {
+						h264Enc.Close()
+						h264Enc = nil
+						h264Failed = true
+					}
+				}
+			} else {
+				if h264Enc != nil {
+					h264Enc.Close()
+					h264Enc = nil
+				}
+				pkt, err = cap.CaptureDelta(mID, sc, q, ff)
+				if err != nil {
+					time.Sleep(250 * time.Millisecond)
+					continue
+				}
 			}
 
 			if pkt == nil {
@@ -472,7 +567,7 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			} else {
 				select {
 				case <-ackCh:
-				case <-time.After(450 * time.Millisecond):
+				case <-time.After(350 * time.Millisecond):
 				case <-stopCh:
 					return
 				}
@@ -530,6 +625,12 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			if v, ok := msg["fps"].(float64); ok {
 				fps = int(v)
 			}
+			if v, ok := msg["bitrate_kbps"].(float64); ok {
+				bitrateKbps = int(v)
+			}
+			if v, ok := msg["codec"].(string); ok && (v == "h264" || v == "tiles") {
+				codec = v
+			}
 			if v, ok := msg["paused"].(bool); ok {
 				paused = v
 			}
@@ -538,6 +639,20 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			select {
 			case ackCh <- struct{}{}:
 			default:
+			}
+		case "audio":
+			if en, ok := msg["enabled"].(bool); ok {
+				cfgMu.Lock()
+				audioEnabled = en
+				cfgMu.Unlock()
+			}
+		case "privacy":
+			if en, ok := msg["enabled"].(bool); ok {
+				SetPrivacyScreen(en)
+			}
+		case "power":
+			if act, ok := msg["action"].(string); ok {
+				ExecutePowerAction(act)
 			}
 		case "move_abs":
 			x, _ := msg["x"].(float64)

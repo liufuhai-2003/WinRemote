@@ -39,6 +39,14 @@ class DesktopView(context: Context) : View(context) {
 
     var inputListener: InputListener? = null
     var trackpadMode: Boolean = true
+    var h264OverlayMode: Boolean = false
+        set(value) {
+            field = value
+            setBackgroundColor(if (value) Color.TRANSPARENT else Color.parseColor("#020617"))
+            postInvalidate()
+        }
+    var videoWidth: Int = 1920
+    var videoHeight: Int = 1080
     var hideLocalCursor: Boolean = false // Default false (dual cursor visible) per user preference; 1-tap toggleable!
         set(value) {
             field = value
@@ -165,24 +173,45 @@ class DesktopView(context: Context) : View(context) {
         inputListener?.onFrameRendered()
     }
 
+    fun updateVideoDimensions(w: Int, h: Int) {
+        if (w > 0 && h > 0 && (videoWidth != w || videoHeight != h)) {
+            videoWidth = w
+            videoHeight = h
+            postInvalidate()
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        synchronized(bitmapLock) {
-            val bmp = frameBitmap ?: return
-            val vw = width.toFloat()
-            val vh = height.toFloat()
-            val bw = bmp.width.toFloat()
-            val bh = bmp.height.toFloat()
-            if (vw <= 0f || vh <= 0f || bw <= 0f || bh <= 0f) return
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
 
+        if (h264OverlayMode) {
+            val bw = videoWidth.toFloat().coerceAtLeast(1f)
+            val bh = videoHeight.toFloat().coerceAtLeast(1f)
             val scale = minOf(vw / bw, vh / bh)
             val dw = bw * scale
             val dh = bh * scale
             val left = (vw - dw) / 2f
             val top = (vh - dh) / 2f
             dstRect.set(left, top, left + dw, top + dh)
-            srcRect.set(0, 0, bmp.width, bmp.height)
-            canvas.drawBitmap(bmp, srcRect, dstRect, paint)
+        } else {
+            synchronized(bitmapLock) {
+                val bmp = frameBitmap ?: return
+                val bw = bmp.width.toFloat()
+                val bh = bmp.height.toFloat()
+                if (bw <= 0f || bh <= 0f) return
+
+                val scale = minOf(vw / bw, vh / bh)
+                val dw = bw * scale
+                val dh = bh * scale
+                val left = (vw - dw) / 2f
+                val top = (vh - dh) / 2f
+                dstRect.set(left, top, left + dw, top + dh)
+                srcRect.set(0, 0, bmp.width, bmp.height)
+                canvas.drawBitmap(bmp, srcRect, dstRect, paint)
+            }
         }
 
         val rcx = remoteCursorX

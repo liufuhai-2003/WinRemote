@@ -36,6 +36,7 @@ const (
 	IDM_ADMIN     = 1003
 	IDM_REVOKE    = 1004
 	IDM_EXIT      = 1005
+	IDM_REMOTE_PC = 1006
 )
 
 var (
@@ -185,6 +186,8 @@ func (t *TrayApp) wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uint
 		switch uint32(wParam & 0xFFFF) {
 		case IDM_INFO:
 			go t.showStatusDialog()
+		case IDM_REMOTE_PC:
+			go openURLInBrowser(fmt.Sprintf("http://127.0.0.1:%d/", t.port))
 		case IDM_AUTOSTART:
 			_ = setAutoStart(!isAutoStartEnabled())
 		case IDM_ADMIN:
@@ -216,6 +219,7 @@ func (t *TrayApp) showMenu() {
 	hMenu, _, _ := procCreatePopupMenu.Call()
 	defer procDestroyMenu.Call(hMenu)
 
+	appendMenuItem(hMenu, MF_STRING, IDM_REMOTE_PC, "🌐 远程控制其他电脑（浏览器控制台）")
 	appendMenuItem(hMenu, MF_STRING, IDM_INFO, "查看连接地址与内存占用")
 	autoFlags := uint32(MF_STRING)
 	if isAutoStartEnabled() {
@@ -234,6 +238,12 @@ func (t *TrayApp) showMenu() {
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	procSetForegroundWin.Call(t.hwnd)
 	procTrackPopupMenu.Call(hMenu, TPM_RIGHTALIGN|TPM_BOTTOMALIGN, uintptr(pt.X), uintptr(pt.Y), 0, t.hwnd, 0)
+}
+
+func openURLInBrowser(u string) {
+	verb, _ := syscall.UTF16PtrFromString("open")
+	urlPtr, _ := syscall.UTF16PtrFromString(u)
+	procShellExecW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(urlPtr)), 0, 0, 1)
 }
 
 func appendMenuItem(hMenu uintptr, flags, id uint32, label string) {

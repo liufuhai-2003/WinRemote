@@ -5,6 +5,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -18,6 +20,8 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.BaseInputConnection
@@ -68,6 +72,13 @@ class RemoteActivity : AppCompatActivity() {
     private lateinit var tabBtnTerminal: Button
 
     private lateinit var desktopView: DesktopView
+    private lateinit var videoTextureView: TextureView
+    private lateinit var h264Decoder: H264Decoder
+    private val audioPlayer = AudioPlayer()
+    private var videoSurface: Surface? = null
+    private var videoW = 0
+    private var videoH = 0
+
     private lateinit var statusLabel: TextView
     private lateinit var kbdBar: LinearLayout
     private lateinit var imeInput: EditText
@@ -95,9 +106,14 @@ class RemoteActivity : AppCompatActivity() {
     // Desktop WS
     private var desktopWs: WebSocket? = null
     private var monitorId = 0
-    private var scale = 0.75
-    private var quality = 60
-    private var fps = 24
+    private var scale = 0.80
+    private var quality = 65
+    private var fps = 28
+    private var bitrateKbps = 1800
+    private var useH264 = true
+    private var audioEnabled = false
+    private var privacyEnabled = false
+    private var syncScreenOff = true
     private var desktopPaused = false
     private var monitors = mutableListOf<Pair<Int, String>>()
 
@@ -117,9 +133,29 @@ class RemoteActivity : AppCompatActivity() {
         baseUrl = intent.getStringExtra("base_url") ?: ""
         sessionToken = intent.getStringExtra("session_token") ?: ""
 
+        h264Decoder = H264Decoder {
+            sendDesktopJson(JSONObject().put("type", "ack"))
+        }
+
         buildUI()
         focusImeProxy()
         connectDesktopWS()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // When waking tablet/phone back up, automatically wake the PC display so user can input password/control
+        if (desktopWs != null) {
+            sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display"))
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Sync screen-off: when tablet/phone turns off screen or goes background, turn off PC display backlight
+        if (syncScreenOff && !isChangingConfigurations && !isFinishing) {
+            sendDesktopJson(JSONObject().put("type", "power").put("action", "monitor_off"))
+        }
     }
 
     private fun buildUI() {
@@ -168,6 +204,30 @@ class RemoteActivity : AppCompatActivity() {
         }
 
         desktopToolsGroup.addView(makeChip("⛶全屏", "#1E293B") { setFullscreenMode(true) })
+
+        lateinit var audioBtn: Button
+        audioBtn = makeChip("🔇音频:关", "#1E293B") {
+            audioEnabled = !audioEnabled
+            sendDesktopJson(JSONObject().put("type", "audio").put("enabled", audioEnabled))
+            if (!audioEnabled) audioPlayer.release()
+            audioBtn.text = if (audioEnabled) "🔊音频:开" else "🔇音频:关"
+            audioBtn.background = chipBg(if (audioEnabled) "#1D4ED8" else "#1E293B")
+            focusImeProxy()
+        }
+        desktopToolsGroup.addView(audioBtn)
+
+        lateinit var privBtn: Button
+        privBtn = makeChip("🕶️防窥:关", "#1E293B") {
+            privacyEnabled = !privacyEnabled
+            sendDesktopJson(JSONObject().put("type", "privacy").put("enabled", privacyEnabled))
+            privBtn.text = if (privacyEnabled) "🕶️防窥:开" else "🕶️防窥:关"
+            privBtn.background = chipBg(if (privacyEnabled) "#92400E" else "#1E293B")
+            toast(if (privacyEnabled) "已开启电脑端防窥黑屏" else "已关闭电脑端防窥黑屏")
+            focusImeProxy()
+        }
+        desktopToolsGroup.addView(privBtn)
+
+        desktopToolsGroup.addView(makeChip("⚡电源", "#1E293B") { openPowerDialog() })
 
         lateinit var cursorBtn: Button
         cursorBtn = makeChip("🖱️双光标", "#1D4ED8") {
@@ -320,8 +380,42 @@ class RemoteActivity : AppCompatActivity() {
             )
         }
 
-        desktopView = DesktopView(this).apply {
+        val videoStage = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            setBackgroundColor(Color.parseColor("#020617"))
+        }
+
+        videoTextureView = TextureView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    videoSurface?.release()
+                    videoSurface = Surface(st)
+                    h264Decoder.setSurface(videoSurface)
+                    applyTextureAspectFit()
+                }
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                    applyTextureAspectFit()
+                }
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    h264Decoder.setSurface(null)
+                    videoSurface?.release()
+                    videoSurface = null
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+        }
+        videoStage.addView(videoTextureView)
+
+        desktopView = DesktopView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
             inputListener = object : DesktopView.InputListener {
                 override fun onMoveAbs(nx: Float, ny: Float) {
                     sendDesktopJson(JSONObject().put("type", "move_abs").put("x", nx).put("y", ny))
@@ -349,7 +443,8 @@ class RemoteActivity : AppCompatActivity() {
                 }
             }
         }
-        col.addView(desktopView)
+        videoStage.addView(desktopView)
+        col.addView(videoStage)
 
         // Optional On-Screen Soft Keyboard & Hotkey Drawer (for phone use without physical keyboard)
         kbdBar = LinearLayout(this).apply {
@@ -628,11 +723,46 @@ class RemoteActivity : AppCompatActivity() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 reconnectDelayMs = 1000L
                 ui.post { statusLabel.text = "🟢 $hostName" }
+                sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display"))
                 sendDesktopConfig()
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                desktopView.applyBinaryPacket(bytes.toByteArray())
+                val arr = bytes.toByteArray()
+                if (arr.isEmpty()) return
+                when (arr[0].toInt() and 0xFF) {
+                    0x04 -> {
+                        if (arr.size >= 6) {
+                            val w = ((arr[2].toInt() and 0xFF) shl 8) or (arr[3].toInt() and 0xFF)
+                            val h = ((arr[4].toInt() and 0xFF) shl 8) or (arr[5].toInt() and 0xFF)
+                            if (w != videoW || h != videoH || !desktopView.h264OverlayMode) {
+                                videoW = w
+                                videoH = h
+                                ui.post {
+                                    desktopView.h264OverlayMode = true
+                                    desktopView.updateVideoDimensions(w, h)
+                                    applyTextureAspectFit()
+                                }
+                            }
+                            if (!h264Decoder.decodePacket(arr)) {
+                                // Fallback seamlessly to dirty-tile JPEG if device codec rejects stream
+                                useH264 = false
+                                ui.post { desktopView.h264OverlayMode = false }
+                                sendDesktopConfig()
+                            }
+                        }
+                    }
+                    0x05 -> {
+                        if (audioEnabled) audioPlayer.playPacket(arr)
+                    }
+                    0x01, 0x02 -> {
+                        if (desktopView.h264OverlayMode) {
+                            ui.post { desktopView.h264OverlayMode = false }
+                        }
+                        desktopView.applyBinaryPacket(arr)
+                    }
+                    else -> desktopView.applyBinaryPacket(arr)
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -676,6 +806,26 @@ class RemoteActivity : AppCompatActivity() {
         desktopWs?.send(o.toString())
     }
 
+    private fun applyTextureAspectFit() {
+        val vw = videoTextureView.width.toFloat()
+        val vh = videoTextureView.height.toFloat()
+        if (vw <= 0f || vh <= 0f || videoW <= 0 || videoH <= 0) return
+        val videoAspect = videoW.toFloat() / videoH.toFloat()
+        val viewAspect = vw / vh
+        val sx: Float
+        val sy: Float
+        if (videoAspect > viewAspect) {
+            sx = 1f
+            sy = viewAspect / videoAspect
+        } else {
+            sx = videoAspect / viewAspect
+            sy = 1f
+        }
+        val m = Matrix()
+        m.setScale(sx, sy, vw / 2f, vh / 2f)
+        videoTextureView.setTransform(m)
+    }
+
     private fun sendDesktopConfig() {
         sendDesktopJson(
             JSONObject().apply {
@@ -684,9 +834,43 @@ class RemoteActivity : AppCompatActivity() {
                 put("scale", scale)
                 put("quality", quality)
                 put("fps", fps)
+                put("bitrate_kbps", bitrateKbps)
+                put("codec", if (useH264) "h264" else "tiles")
                 put("paused", desktopPaused)
             }
         )
+    }
+
+    private fun openPowerDialog() {
+        val opts = arrayOf(
+            "🌙 关闭电脑屏幕（仅熄屏不锁机）",
+            "☀️ 点亮 / 唤醒电脑屏幕",
+            "🔒 锁定电脑（Win+L）",
+            "🔄 重启电脑（需二次确认）",
+            "⏻ 关闭电脑（需二次确认）"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("⚡ 远程电源与屏幕控制")
+            .setItems(opts) { _, which ->
+                when (which) {
+                    0 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "monitor_off")); toast("已关闭电脑屏幕") }
+                    1 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display")); toast("已点亮电脑屏幕") }
+                    2 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "lock")); toast("已锁定电脑") }
+                    3 -> confirmPower("restart", "确定要重启远程电脑吗？")
+                    4 -> confirmPower("shutdown", "确定要关闭远程电脑吗？关机后将断开连接。")
+                }
+                focusImeProxy()
+            }.setOnDismissListener { focusImeProxy() }.show()
+    }
+
+    private fun confirmPower(action: String, msg: String) {
+        AlertDialog.Builder(this).setTitle("危险操作确认").setMessage(msg)
+            .setPositiveButton("确定执行") { _, _ ->
+                sendDesktopJson(JSONObject().put("type", "power").put("action", action))
+                toast("已发送指令，3 秒后执行")
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun sendMouseBtn(btn: String, act: String) {
@@ -704,26 +888,35 @@ class RemoteActivity : AppCompatActivity() {
     // --- Settings & Clipboard Dialogs ---
     private fun openSettingsDialog() {
         val items = mutableListOf<String>()
-        items.add("画质：高清 (90%缩放 / 80画质 / 24FPS)")
-        items.add("画质：均衡低延迟 (75%缩放 / 60画质 / 24FPS)")
-        items.add("画质：极速超低延迟 (55%缩放 / 45画质 / 24FPS)")
+        items.add("画质：超清 H.264 (100%缩放 / 3Mbps / 30FPS)")
+        items.add("画质：均衡流畅 H.264 (80%缩放 / 1.8Mbps / 28FPS)")
+        items.add("画质：省流量极速 H.264 (65%缩放 / 1.0Mbps / 24FPS)")
+        items.add("切换编码：当前为 ${if (useH264) "H.264 视频流" else "分块图片流"}（点击切换）")
+        items.add("同步熄屏：${if (syncScreenOff) "已开启（平板熄屏时电脑自动熄屏）" else "已关闭"}（点击切换）")
         for ((id, name) in monitors) {
             items.add("切换显示器：$name [$id]")
         }
         AlertDialog.Builder(this)
-            .setTitle("画面与显示器设置")
+            .setTitle("画面、编码与显示器设置")
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
-                    0 -> { scale = 0.90; quality = 80; fps = 24 }
-                    1 -> { scale = 0.75; quality = 60; fps = 24 }
-                    2 -> { scale = 0.55; quality = 45; fps = 24 }
+                    0 -> { useH264 = true; scale = 1.00; bitrateKbps = 3000; fps = 30 }
+                    1 -> { useH264 = true; scale = 0.80; bitrateKbps = 1800; fps = 28 }
+                    2 -> { useH264 = true; scale = 0.65; bitrateKbps = 1000; fps = 24 }
+                    3 -> {
+                        useH264 = !useH264
+                        if (!useH264) desktopView.h264OverlayMode = false
+                    }
+                    4 -> {
+                        syncScreenOff = !syncScreenOff
+                        toast(if (syncScreenOff) "已开启同步熄屏" else "已关闭同步熄屏")
+                    }
                     else -> {
-                        val mIdx = which - 3
+                        val mIdx = which - 5
                         if (mIdx in monitors.indices) monitorId = monitors[mIdx].first
                     }
                 }
                 sendDesktopConfig()
-                toast("已应用画面设置")
                 focusImeProxy()
             }.setOnDismissListener { focusImeProxy() }.show()
     }
@@ -989,6 +1182,9 @@ class RemoteActivity : AppCompatActivity() {
         destroyed = true
         desktopWs?.close(1000, "closed")
         termWs?.close(1000, "closed")
+        h264Decoder.release()
+        videoSurface?.release()
+        audioPlayer.release()
         desktopView.releaseBitmap()
         super.onDestroy()
     }

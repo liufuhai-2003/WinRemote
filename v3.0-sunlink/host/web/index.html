@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>☀️ SunLink v3.0 · Fullsun 远程控制台</title>
+<style>
+:root{--bg:#0b1120;--panel:#131c31;--panel2:#1e293b;--border:#28354d;--text:#f1f5f9;--muted:#94a3b8;--accent:#3b82f6;--gold:#fbbf24;--green:#22c55e;--red:#ef4444;}
+*{box-sizing:border-box;}
+html,body{margin:0;padding:0;width:100%;height:100%;background:var(--bg);color:var(--text);font-family:"Microsoft YaHei UI",-apple-system,sans-serif;overflow:hidden;}
+.hidden{display:none!important;}
+.center-wrap{width:100%;height:100%;display:flex;align-items:center;justify-content:center;padding:20px;background:radial-gradient(circle at top,#172554 0%,#0b1120 65%);overflow:auto;}
+.card{width:100%;max-width:520px;background:rgba(19,28,49,.94);border:1px solid var(--border);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.45);}
+h1{margin:0 0 4px;font-size:21px;}
+.sub{color:var(--gold);font-size:12px;margin:0 0 16px;}
+.muted{color:var(--muted);font-size:12px;}
+input,select,textarea{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:13px;outline:none;width:100%;}
+input:focus{border-color:var(--accent);}
+.row{display:flex;gap:8px;align-items:center;}
+.btn{border:none;border-radius:8px;padding:8px 14px;font-size:13px;font-weight:600;color:#fff;background:var(--accent);cursor:pointer;white-space:nowrap;}
+.btn-s{background:var(--panel2);border:1px solid var(--border);}
+.btn-d{background:#991b1b;}
+.host-item{display:flex;align-items:center;justify-content:space-between;padding:12px;margin-top:8px;border-radius:10px;background:var(--bg);border:1px solid var(--border);cursor:pointer;}
+.host-item:hover{border-color:var(--accent);}
+.shell{display:flex;flex-direction:column;width:100%;height:100%;}
+.bar{display:flex;align-items:center;gap:5px;padding:5px 8px;background:var(--panel);border-bottom:1px solid var(--border);overflow-x:auto;flex-shrink:0;}
+.chip{border:1px solid var(--border);background:var(--panel2);color:var(--text);padding:4px 9px;border-radius:7px;font-size:12px;cursor:pointer;white-space:nowrap;}
+.chip.on{background:#1d4ed8;border-color:#60a5fa;}
+.chip.warn{background:#92400e;border-color:#f59e0b;}
+.stage{flex:1;position:relative;display:flex;align-items:center;justify-content:center;background:#020617;overflow:hidden;min-height:0;}
+canvas{max-width:100%;max-height:100%;object-fit:contain;outline:none;display:block;}
+canvas.hide-cur{cursor:none;}
+.panel{flex:1;display:flex;flex-direction:column;min-height:0;padding:10px;}
+.flist{flex:1;overflow:auto;margin-top:8px;}
+.frow{display:flex;justify-content:space-between;padding:8px 10px;border-bottom:1px solid #1e293b;cursor:pointer;font-size:13px;}
+.frow:hover{background:#131c31;}
+pre.term{flex:1;margin:8px 0;padding:10px;background:#020617;color:#e2e8f0;font-family:Consolas,monospace;font-size:13px;overflow:auto;white-space:pre-wrap;}
+.exit-fs{position:fixed;top:10px;right:10px;z-index:99;background:rgba(15,23,42,.75);color:#fff;border:1px solid rgba(96,165,250,.5);border-radius:14px;padding:4px 10px;font-size:12px;cursor:pointer;}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#0f172a;border:1px solid var(--border);padding:8px 16px;border-radius:999px;font-size:12px;z-index:100;}
+</style>
+</head>
+<body>
+<!-- Host Manager / Connect Screen -->
+<div id="home-view" class="center-wrap">
+  <div class="card">
+    <h1>☀️ SunLink v3.0</h1>
+    <p class="sub">Fullsun 电脑控电脑控制台 · 支持 H.264 视频流 / 音频 / 防窥黑屏 / 文件 / 终端</p>
+    <div class="row" style="margin-bottom:10px;">
+      <input id="in-name" placeholder="电脑名称（如：宿舍电脑）" style="flex:1;" />
+      <input id="in-url" placeholder="地址（如 https://frp-use.com:56925）" style="flex:1.6;" />
+      <button class="btn" id="btn-add">添加</button>
+    </div>
+    <div class="row" style="margin-bottom:10px;">
+      <button class="btn btn-s" id="btn-connect-self" style="width:100%;">直接连接当前网页所在电脑</button>
+    </div>
+    <div id="host-list"></div>
+    <div id="auth-msg" class="muted" style="margin-top:12px;"></div>
+  </div>
+</div>
+
+<!-- Active Remote Workspace -->
+<div id="work-view" class="shell hidden">
+  <div id="top-bar" class="bar">
+    <span id="lbl-status" style="font-size:12px;color:#4ade80;margin-right:4px;white-space:nowrap;">🟢 已连接</span>
+    <button class="chip on" id="t-desk">🖥️桌面</button>
+    <button class="chip" id="t-file">📁文件</button>
+    <button class="chip" id="t-term">⌨️终端</button>
+    <span id="desk-tools" class="row" style="gap:5px;">
+      <button class="chip" id="b-fs">⛶全屏</button>
+      <button class="chip on" id="b-cur">🖱️双光标</button>
+      <button class="chip" id="b-audio">🔇音频:关</button>
+      <button class="chip" id="b-priv">🕶️防窥:关</button>
+      <button class="chip" id="b-codec">🎬H.264</button>
+      <select id="sel-mon" class="chip" style="width:auto;"></select>
+      <select id="sel-pow" class="chip" style="width:auto;">
+        <option value="">⚡电源指令...</option>
+        <option value="monitor_off">🌙 关闭电脑屏幕</option>
+        <option value="wake_display">☀️ 点亮电脑屏幕</option>
+        <option value="lock">🔒 锁定电脑</option>
+        <option value="restart">🔄 重启电脑</option>
+        <option value="shutdown">⏻ 关机</option>
+      </select>
+      <button class="chip" id="b-clip">📋剪贴板</button>
+      <button class="chip" id="b-rel">🔄释键</button>
+    </span>
+    <button class="chip" id="b-back" style="background:#7f1d1d;">✕断开</button>
+  </div>
+
+  <div id="p-desk" class="stage">
+    <canvas id="cv" tabindex="0"></canvas>
+  </div>
+
+  <div id="p-file" class="panel hidden">
+    <div id="f-drives" class="row" style="overflow-x:auto;margin-bottom:6px;"></div>
+    <div class="row">
+      <button class="chip" id="f-up">⬆️上级</button>
+      <input id="f-path" readonly style="flex:1;" />
+      <button class="chip" id="f-mkdir">➕文件夹</button>
+      <label class="chip">⬆️上传<input id="f-upload" type="file" multiple hidden /></label>
+    </div>
+    <div id="f-list" class="flist"></div>
+  </div>
+
+  <div id="p-term" class="panel hidden">
+    <div class="row">
+      <button class="chip tq" data-c="dir">dir</button>
+      <button class="chip tq" data-c="ipconfig">ipconfig</button>
+      <button class="chip tq" data-c="whoami">whoami</button>
+      <button class="chip" id="t-clr">🧹清屏</button>
+    </div>
+    <pre id="t-out" class="term"></pre>
+    <div class="row">
+      <input id="t-in" placeholder="输入 PowerShell 命令回车执行..." />
+      <button class="btn" id="t-send">执行</button>
+    </div>
+  </div>
+</div>
+
+<button id="btn-exit-fs" class="exit-fs hidden">↙ 退出全屏</button>
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(function(){
+const LS_HOSTS="sl_pc_hosts", LS_DEVID="sl_pc_devid";
+let devId = localStorage.getItem(LS_DEVID) || ("pc-"+Math.random().toString(36).slice(2)+Date.now().toString(36));
+localStorage.setItem(LS_DEVID, devId);
+
+let curHost=null, sessionTok="", ws=null, termWs=null;
+let useH264 = !!(window.VideoDecoder && window.isSecureContext);
+let audioOn=false, privOn=false, hideCur=false, paused=false, monId=0;
+let curDir="", parDir="";
+let rcx=-1, rcy=-1;
+let decoder=null, decConfigured=false, frameTs=0;
+let audioCtx=null, nextAudioTime=0;
+
+const cv=document.getElementById("cv"), ctx=cv.getContext("2d");
+const offCv=document.createElement("canvas"), offCtx=offCv.getContext("2d");
+
+function toast(m){const e=document.getElementById("toast");e.textContent=m;e.classList.remove("hidden");clearTimeout(e._t);e._t=setTimeout(()=>e.classList.add("hidden"),2200);}
+function normUrl(u){u=u.trim().replace(/\/+$/,"");if(!/^https?:\/\//i.test(u))u=(/^(192\.168\.|10\.|127\.|100\.)/.test(u)?"http://":"https://")+u;return u;}
+function loadHosts(){try{return JSON.parse(localStorage.getItem(LS_HOSTS)||"[]");}catch(_){return [];}}
+function saveHosts(a){localStorage.setItem(LS_HOSTS,JSON.stringify(a));}
+
+function renderHosts(){
+  const box=document.getElementById("host-list"); box.innerHTML="";
+  const list=loadHosts();
+  list.forEach((h,idx)=>{
+    const d=document.createElement("div"); d.className="host-item";
+    d.innerHTML=`<div><b>🖥️ ${h.name}</b><div class="muted">${h.url}</div></div><button class="btn btn-d" style="padding:4px 8px;font-size:12px;">删除</button>`;
+    d.firstChild.onclick=()=>connectHost(h);
+    d.lastChild.onclick=(e)=>{e.stopPropagation();list.splice(idx,1);saveHosts(list);renderHosts();};
+    box.appendChild(d);
+  });
+}
+
+document.getElementById("btn-add").onclick=()=>{
+  const n=document.getElementById("in-name").value.trim()||"Windows 电脑";
+  const u=document.getElementById("in-url").value.trim();
+  if(!u) return toast("请输入地址");
+  const list=loadHosts(); list.push({name:n,url:normUrl(u),token:""}); saveHosts(list);
+  document.getElementById("in-name").value=""; document.getElementById("in-url").value="";
+  renderHosts();
+};
+document.getElementById("btn-connect-self").onclick=()=>connectHost({name:location.host,url:location.origin,token:localStorage.getItem("sl_tok_"+location.origin)||""});
+
+async function connectHost(h){
+  curHost=h; const msg=document.getElementById("auth-msg");
+  msg.textContent="正在连接 "+h.url+" ...（首次连接请在目标电脑弹窗点「是(Y)」）";
+  try{
+    const r=await fetch(h.url+"/api/auth/connect",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({device_id:devId,device_name:"PC 浏览器控制台",device_token:h.token||""})});
+    let d=await r.json();
+    if(d.status==="pending"){
+      for(let i=0;i<5;i++){
+        const pr=await fetch(h.url+"/api/auth/status/"+encodeURIComponent(d.request_id));
+        d=await pr.json();
+        if(d.status!=="pending") break;
+      }
+    }
+    if(d.status!=="approved"){msg.textContent="连接未获批准或超时";return;}
+    sessionTok=d.session_token;
+    if(d.device_token){
+      h.token=d.device_token;
+      const list=loadHosts(); const f=list.find(x=>x.url===h.url); if(f){f.token=d.device_token;saveHosts(list);}
+      localStorage.setItem("sl_tok_"+h.url,d.device_token);
+    }
+    enterWork();
+  }catch(e){msg.textContent="连接失败："+e.message;}
+}
+
+function enterWork(){
+  document.getElementById("home-view").classList.add("hidden");
+  document.getElementById("work-view").classList.remove("hidden");
+  document.getElementById("b-codec").textContent=useH264?"🎬H.264":"🖼️分块";
+  openDesktopWS();
+}
+
+function wsUrl(path){
+  const u=curHost.url.replace(/^http:/,"ws:").replace(/^https:/,"wss:");
+  return u+path+(path.includes("?")?"&":"?")+"token="+encodeURIComponent(sessionTok);
+}
+
+function sendWS(o){if(ws&&ws.readyState===1)ws.send(JSON.stringify(o));}
+
+function initH264Decoder(){
+  if(decoder){try{decoder.close();}catch(_){} decoder=null; decConfigured=false;}
+  if(!useH264 || !window.VideoDecoder) return;
+  decoder = new VideoDecoder({
+    output: (frame)=>{
+      if(offCv.width!==frame.displayWidth||offCv.height!==frame.displayHeight){
+        offCv.width=frame.displayWidth; offCv.height=frame.displayHeight;
+        cv.width=frame.displayWidth; cv.height=frame.displayHeight;
+      }
+      offCtx.drawImage(frame,0,0);
+      frame.close();
+      redrawMain();
+      sendWS({type:"ack"});
+    },
+    error: ()=>{ useH264=false; sendConfig(); }
+  });
+}
+
+function redrawMain(){
+  if(offCv.width<=0) return;
+  ctx.drawImage(offCv,0,0);
+  if(rcx>=0&&rcy>=0){
+    const x=rcx*cv.width, y=rcy*cv.height;
+    ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x,y+18); ctx.lineTo(x+5,y+14); ctx.lineTo(x+9,y+21); ctx.lineTo(x+12,y+19); ctx.lineTo(x+8,y+12); ctx.lineTo(x+14,y+12); ctx.closePath();
+    ctx.fillStyle="#fff"; ctx.fill(); ctx.strokeStyle="#000"; ctx.lineWidth=1.5; ctx.stroke();
+  }
+}
+
+function playAudioPcm(u8){
+  if(!audioOn) return;
+  const rate=(u8[1]<<8)|u8[2];
+  const samples=(u8.length-4)/2; if(samples<=0) return;
+  if(!audioCtx) audioCtx=new (window.AudioContext||window.webkitAudioContext)({sampleRate:rate});
+  if(audioCtx.state==="suspended") audioCtx.resume();
+  const buf=audioCtx.createBuffer(1,samples,rate);
+  const ch=buf.getChannelData(0);
+  const dv=new DataView(u8.buffer,u8.byteOffset+4,u8.byteLength-4);
+  for(let i=0;i<samples;i++) ch[i]=dv.getInt16(i*2,true)/32768.0;
+  const src=audioCtx.createBufferSource(); src.buffer=buf; src.connect(audioCtx.destination);
+  const now=audioCtx.currentTime;
+  if(nextAudioTime<now) nextAudioTime=now+0.02;
+  src.start(nextAudioTime); nextAudioTime+=buf.duration;
+}
+
+function openDesktopWS(){
+  if(ws){ws.onclose=null;ws.close();}
+  initH264Decoder();
+  ws=new WebSocket(wsUrl("/ws/desktop"));
+  ws.binaryType="arraybuffer";
+  ws.onopen=()=>{document.getElementById("lbl-status").textContent="🟢 "+curHost.name; sendConfig();};
+  ws.onmessage=async(ev)=>{
+    if(typeof ev.data==="string"){
+      const m=JSON.parse(ev.data);
+      if(m.type==="ping") sendWS({type:"pong"});
+      else if(m.type==="monitors"){
+        const s=document.getElementById("sel-mon"); s.innerHTML="";
+        (m.monitors||[]).forEach(x=>{const o=document.createElement("option");o.value=x.id;o.textContent=x.name;s.appendChild(o);});
+      }
+      return;
+    }
+    const u8=new Uint8Array(ev.data); if(u8.length<5) return;
+    const t=u8[0];
+    if(t===3){ rcx=((u8[1]<<8)|u8[2])/65535; rcy=((u8[3]<<8)|u8[4])/65535; redrawMain(); return; }
+    if(t===5){ playAudioPcm(u8); return; }
+    if(t===4 && decoder){
+      const isKey=u8[1]===1, w=(u8[2]<<8)|u8[3], h=(u8[4]<<8)|u8[5];
+      if(!decConfigured){
+        if(!isKey) return;
+        decoder.configure({codec:"avc1.42E01F",codedWidth:w,codedHeight:h,optimizeForLatency:true});
+        decConfigured=true;
+      }
+      decoder.decode(new EncodedVideoChunk({type:isKey?"key":"delta",timestamp:frameTs,data:u8.subarray(6)}));
+      frameTs+=33333;
+      return;
+    }
+    if(t===1||t===2){
+      const w=(u8[1]<<8)|u8[2], h=(u8[3]<<8)|u8[4];
+      if(offCv.width!==w||offCv.height!==h){offCv.width=w;offCv.height=h;cv.width=w;cv.height=h;}
+      if(t===1){
+        const bmp=await createImageBitmap(new Blob([u8.subarray(5)],{type:"image/jpeg"}));
+        offCtx.drawImage(bmp,0,0); bmp.close();
+      }else{
+        const cnt=(u8[5]<<8)|u8[6]; let p=7;
+        for(let i=0;i<cnt&&p+12<=u8.length;i++){
+          const x=(u8[p]<<8)|u8[p+1], y=(u8[p+2]<<8)|u8[p+3];
+          const ln=(u8[p+8]<<24)|(u8[p+9]<<16)|(u8[p+10]<<8)|u8[p+11]; p+=12;
+          if(ln>0&&p+ln<=u8.length){
+            const bmp=await createImageBitmap(new Blob([u8.subarray(p,p+ln)],{type:"image/jpeg"}));
+            offCtx.drawImage(bmp,x,y); bmp.close();
+          }
+          p+=ln;
+        }
+      }
+      redrawMain(); sendWS({type:"ack"});
+    }
+  };
+  ws.onclose=()=>{document.getElementById("lbl-status").textContent="🔴 已断开";};
+}
+
+function sendConfig(){
+  sendWS({type:"config",monitor_id:monId,scale:0.85,quality:65,fps:28,bitrate_kbps:1800,codec:useH264?"h264":"tiles",paused});
+}
+
+// Mouse & Keyboard on PC Browser
+function norm(e){const r=cv.getBoundingClientRect();return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))};}
+let lastM=0;
+cv.onpointermove=(e)=>{const n=performance.now();if(n-lastM<14)return;lastM=n;const p=norm(e);sendWS({type:"move_abs",x:p.x,y:p.y});};
+cv.onpointerdown=(e)=>{e.preventDefault();cv.focus();const p=norm(e);const b=e.button===2?"right":e.button===1?"middle":"left";sendWS({type:"mouse_btn",button:b,action:"down",x:p.x,y:p.y});};
+cv.onpointerup=(e)=>{e.preventDefault();const b=e.button===2?"right":e.button===1?"middle":"left";sendWS({type:"mouse_btn",button:b,action:"up"});};
+cv.oncontextmenu=(e)=>e.preventDefault();
+cv.onwheel=(e)=>{e.preventDefault();sendWS({type:"wheel",dy:e.deltaY>0?-120:120,dx:0});};
+window.addEventListener("keydown",(e)=>{
+  if(document.getElementById("p-desk").classList.contains("hidden")) return;
+  const tag=(document.activeElement||{}).tagName; if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT") return;
+  if(["Control","Alt","Shift","Meta"].includes(e.key)) return;
+  e.preventDefault();
+  if(e.ctrlKey||e.altKey||e.metaKey){
+    const ks=[]; if(e.ctrlKey)ks.push("ctrl"); if(e.altKey)ks.push("alt"); if(e.shiftKey)ks.push("shift"); if(e.metaKey)ks.push("win"); ks.push(e.key);
+    sendWS({type:"hotkey",keys:ks});
+  }else if(e.key.length===1){sendWS({type:"text",text:e.key});}
+  else{sendWS({type:"key",key:e.key,action:"press"});}
+});
+
+// Toolbar actions
+function setTab(t){
+  ["desk","file","term"].forEach(k=>{
+    document.getElementById("p-"+k).classList.toggle("hidden",k!==t);
+    document.getElementById("t-"+k).classList.toggle("on",k===t);
+  });
+  document.getElementById("desk-tools").classList.toggle("hidden",t!=="desk");
+  paused=(t!=="desk"); sendConfig();
+  if(t==="file"&&!curDir) loadDrives();
+  if(t==="term"&&!termWs) openTermWS();
+}
+document.getElementById("t-desk").onclick=()=>setTab("desk");
+document.getElementById("t-file").onclick=()=>setTab("file");
+document.getElementById("t-term").onclick=()=>setTab("term");
+document.getElementById("b-cur").onclick=(e)=>{hideCur=!hideCur;cv.classList.toggle("hide-cur",hideCur);e.target.textContent=hideCur?"🖱️单光标":"🖱️双光标";e.target.classList.toggle("on",!hideCur);};
+document.getElementById("b-audio").onclick=(e)=>{audioOn=!audioOn;sendWS({type:"audio",enabled:audioOn});e.target.textContent=audioOn?"🔊音频:开":"🔇音频:关";e.target.classList.toggle("on",audioOn);};
+document.getElementById("b-priv").onclick=(e)=>{privOn=!privOn;sendWS({type:"privacy",enabled:privOn});e.target.textContent=privOn?"🕶️防窥:开":"🕶️防窥:关";e.target.classList.toggle("warn",privOn);};
+document.getElementById("b-codec").onclick=(e)=>{useH264=!useH264;e.target.textContent=useH264?"🎬H.264":"🖼️分块";initH264Decoder();sendConfig();};
+document.getElementById("sel-mon").onchange=(e)=>{monId=parseInt(e.target.value,10);sendConfig();};
+document.getElementById("sel-pow").onchange=(e)=>{
+  const v=e.target.value; e.target.value=""; if(!v) return;
+  if((v==="restart"||v==="shutdown")&&!confirm("确定要"+(v==="restart"?"重启":"关闭")+"远程电脑吗？")) return;
+  sendWS({type:"power",action:v}); toast("已发送电源指令");
+};
+document.getElementById("b-rel").onclick=()=>{sendWS({type:"release_all"});toast("已释放按键");};
+document.getElementById("b-clip").onclick=async()=>{
+  const r=await fetch(curHost.url+"/api/clipboard",{headers:{"X-Session-Token":sessionTok}});
+  const d=await r.json();
+  const txt=prompt("电脑剪贴板内容（修改后点确定可发送回电脑）：",d.text||"");
+  if(txt!==null){await fetch(curHost.url+"/api/clipboard",{method:"POST",headers:{"X-Session-Token":sessionTok,"Content-Type":"application/json"},body:JSON.stringify({text:txt})});toast("已同步到电脑剪贴板");}
+};
+document.getElementById("b-fs").onclick=()=>{document.documentElement.requestFullscreen?.();document.getElementById("top-bar").classList.add("hidden");document.getElementById("btn-exit-fs").classList.remove("hidden");};
+document.getElementById("btn-exit-fs").onclick=()=>{document.exitFullscreen?.();document.getElementById("top-bar").classList.remove("hidden");document.getElementById("btn-exit-fs").classList.add("hidden");};
+document.getElementById("b-back").onclick=()=>{if(ws)ws.close();if(termWs)termWs.close();document.getElementById("work-view").classList.add("hidden");document.getElementById("home-view").classList.remove("hidden");};
+
+// Files
+async function loadDrives(){
+  const r=await fetch(curHost.url+"/api/files/drives",{headers:{"X-Session-Token":sessionTok}});
+  const d=await r.json(); const box=document.getElementById("f-drives"); box.innerHTML="";
+  const addB=(l,p)=>{const b=document.createElement("button");b.className="chip";b.textContent=l;b.onclick=()=>loadDir(p);box.appendChild(b);};
+  addB("🏠用户目录",d.home); (d.drives||[]).forEach(x=>addB("💽"+x.label,x.path));
+  loadDir(d.home);
+}
+async function loadDir(p){
+  const r=await fetch(curHost.url+"/api/files/list?path="+encodeURIComponent(p),{headers:{"X-Session-Token":sessionTok}});
+  const d=await r.json(); curDir=d.path; parDir=d.parent||""; document.getElementById("f-path").value=curDir;
+  const fl=document.getElementById("f-list"); fl.innerHTML="";
+  (d.items||[]).forEach(it=>{
+    const row=document.createElement("div"); row.className="frow";
+    row.innerHTML=`<span>${it.is_dir?"📁":"📄"} ${it.name}</span><span class="muted">${it.is_dir?"":it.size+" B"}</span>`;
+    row.onclick=()=>{if(it.is_dir)loadDir(it.path);else window.open(curHost.url+"/api/files/download?path="+encodeURIComponent(it.path)+"&token="+encodeURIComponent(sessionTok));};
+    fl.appendChild(row);
+  });
+}
+document.getElementById("f-up").onclick=()=>{if(parDir)loadDir(parDir);};
+document.getElementById("f-mkdir").onclick=async()=>{const n=prompt("文件夹名称：");if(!n)return;await fetch(curHost.url+"/api/files/mkdir",{method:"POST",headers:{"X-Session-Token":sessionTok,"Content-Type":"application/json"},body:JSON.stringify({dir:curDir,name:n})});loadDir(curDir);};
+document.getElementById("f-upload").onchange=async(e)=>{
+  const fd=new FormData(); for(const f of e.target.files) fd.append("files",f,f.name);
+  await fetch(curHost.url+"/api/files/upload?dir="+encodeURIComponent(curDir),{method:"POST",headers:{"X-Session-Token":sessionTok},body:fd});
+  toast("上传完成"); loadDir(curDir); e.target.value="";
+};
+
+// Terminal
+function openTermWS(){
+  termWs=new WebSocket(wsUrl("/ws/terminal?shell=powershell"));
+  termWs.onmessage=(ev)=>{const m=JSON.parse(ev.data);if(m.type==="output"){const o=document.getElementById("t-out");o.textContent+=m.data;o.scrollTop=o.scrollHeight;}};
+}
+function sendTerm(c){if(!termWs)openTermWS();document.getElementById("t-out").textContent+="> "+c+"\n";termWs.send(JSON.stringify({type:"input",data:c}));}
+document.getElementById("t-send").onclick=()=>{const i=document.getElementById("t-in");sendTerm(i.value);i.value="";};
+document.getElementById("t-in").onkeydown=(e)=>{if(e.key==="Enter"){sendTerm(e.target.value);e.target.value="";}};
+document.getElementById("t-clr").onclick=()=>{document.getElementById("t-out").textContent="";};
+document.querySelectorAll(".tq").forEach(b=>b.onclick=()=>sendTerm(b.dataset.c));
+
+renderHosts();
+})();
+</script>
+</body>
+</html>

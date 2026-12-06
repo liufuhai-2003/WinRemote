@@ -183,9 +183,10 @@ func GetMonitorRect(monitorID int) (left, top, width, height int) {
 	return m.Left, m.Top, m.Width, m.Height
 }
 
-// ScreenCapturer reuses memory buffers and encodes only dirty 96x96 tiles for ultra-low bandwidth.
+// ScreenCapturer reuses memory buffers and supports both H.264 scaled BGRA and 96x96 dirty-tile JPEG.
 type ScreenCapturer struct {
 	rawBGRA    []byte
+	scaledBGRA []byte
 	scaledImg  *image.RGBA
 	tileHashes []uint32
 	lastCols   int
@@ -207,10 +208,108 @@ func (s *ScreenCapturer) Reset() {
 
 func (s *ScreenCapturer) Release() {
 	s.rawBGRA = nil
+	s.scaledBGRA = nil
 	s.scaledImg = nil
 	s.tileHashes = nil
 	s.outBuf.Reset()
 	s.tileBuf.Reset()
+}
+
+// CaptureScaledBGRA captures monitor into a reused even-dimension top-down BGRA buffer for H.264 encoding.
+func (s *ScreenCapturer) CaptureScaledBGRA(monitorID int, scale float64) ([]byte, int, int, error) {
+	left, top, width, height := GetMonitorRect(monitorID)
+	if width <= 0 || height <= 0 {
+		return nil, 0, 0, fmt.Errorf("invalid monitor size")
+	}
+	if scale < 0.25 {
+		scale = 0.25
+	} else if scale > 1.0 {
+		scale = 1.0
+	}
+
+	needed := width * height * 4
+	if len(s.rawBGRA) != needed {
+		s.rawBGRA = make([]byte, needed)
+	}
+
+	hdcScreen, _, _ := procGetDC.Call(0)
+	if hdcScreen == 0 {
+		return nil, 0, 0, fmt.Errorf("GetDC failed")
+	}
+	defer procReleaseDC.Call(0, hdcScreen)
+
+	hdcMem, _, _ := procCreateCompatDC.Call(hdcScreen)
+	if hdcMem == 0 {
+		return nil, 0, 0, fmt.Errorf("CreateCompatibleDC failed")
+	}
+	defer procDeleteDC.Call(hdcMem)
+
+	hbm, _, _ := procCreateCompatBmp.Call(hdcScreen, uintptr(width), uintptr(height))
+	if hbm == 0 {
+		return nil, 0, 0, fmt.Errorf("CreateCompatibleBitmap failed")
+	}
+	defer procDeleteObject.Call(hbm)
+
+	oldObj, _, _ := procSelectObject.Call(hdcMem, hbm)
+	defer procSelectObject.Call(hdcMem, oldObj)
+
+	ok, _, _ := procBitBlt.Call(
+		hdcMem, 0, 0, uintptr(width), uintptr(height),
+		hdcScreen, uintptr(int32(left)), uintptr(int32(top)), SRCCOPY,
+	)
+	if ok == 0 {
+		return nil, 0, 0, fmt.Errorf("BitBlt failed")
+	}
+
+	var bi bitmapInfo
+	bi.bmiHeader.biSize = uint32(unsafe.Sizeof(bi.bmiHeader))
+	bi.bmiHeader.biWidth = int32(width)
+	bi.bmiHeader.biHeight = -int32(height)
+	bi.bmiHeader.biPlanes = 1
+	bi.bmiHeader.biBitCount = 32
+	bi.bmiHeader.biCompression = 0
+
+	lines, _, _ := procGetDIBits.Call(
+		hdcMem, hbm, 0, uintptr(height),
+		uintptr(unsafe.Pointer(&s.rawBGRA[0])),
+		uintptr(unsafe.Pointer(&bi)),
+		DIB_RGB_COLORS,
+	)
+	if lines == 0 {
+		return nil, 0, 0, fmt.Errorf("GetDIBits failed")
+	}
+
+	outW := int(float64(width)*scale) &^ 1
+	outH := int(float64(height)*scale) &^ 1
+	if outW < 64 {
+		outW = 64
+	}
+	if outH < 64 {
+		outH = 64
+	}
+	if outW == width && outH == height {
+		return s.rawBGRA, outW, outH, nil
+	}
+
+	outBytes := outW * outH * 4
+	if len(s.scaledBGRA) != outBytes {
+		s.scaledBGRA = make([]byte, outBytes)
+	}
+	for y := 0; y < outH; y++ {
+		sy := (y * height) / outH
+		srcRow := sy * width * 4
+		dstRow := y * outW * 4
+		for x := 0; x < outW; x++ {
+			sx := (x * width) / outW
+			si := srcRow + sx*4
+			di := dstRow + x*4
+			s.scaledBGRA[di] = s.rawBGRA[si]
+			s.scaledBGRA[di+1] = s.rawBGRA[si+1]
+			s.scaledBGRA[di+2] = s.rawBGRA[si+2]
+			s.scaledBGRA[di+3] = 255
+		}
+	}
+	return s.scaledBGRA, outW, outH, nil
 }
 
 // CaptureDelta captures the screen and returns either:
