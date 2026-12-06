@@ -44,14 +44,14 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
-            text = "WinRemote v2.0"
+            text = "☀️ SunLink  v2.2"
             setTextColor(Color.WHITE)
             textSize = 22f
             paint.isFakeBoldText = true
         })
         titleCol.addView(TextView(this).apply {
-            text = "本机名称：${HostStore.getDeviceName(this@MainActivity)}（点击卡片连接，长按编辑）"
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = "Fullsun 旗下轻量远程控制 · 本机：${HostStore.getDeviceName(this@MainActivity)}"
+            setTextColor(Color.parseColor("#FBBF24"))
             textSize = 12f
         })
         header.addView(titleCol)

@@ -1,7 +1,11 @@
-# WinRemote — 轻量级 Windows 远程控制套件
+# ☀️ Fullsun SunLink (晴连) — 轻量级 Windows 远程控制套件
 
-本仓库包含两个平行版本，按需选择使用：
+<p align="left">
+  <img src="./v2.2-sunlink/sunlink-icon.png" width="96" alt="Fullsun SunLink Icon" />
+</p>
 
-- **[`v2/`](./v2)（推荐 · 最终主力版）**：Go 单文件常驻系统托盘电脑端（`WinRemote-Host.exe`，空闲内存仅 ~8–15 MB，96×96 分块增量低带宽推流） + 原生安卓/平板主控端（`WinRemote.apk`，支持多电脑列表、原生接管实体 `Esc` 键与外接鼠标）。
-  - 👉 **直接下载编译好的安装包**：点击右侧 **[Releases](../../releases)** 即可一键下载 `WinRemote-Host.exe` 与 `WinRemote.apk`！
-- **[`v1/`](./v1)（Python + 网页版）**：基于 Python 3 + 手机/平板浏览器打开即用的 PWA 网页版（含打包好的 `WinRemote-v1.1.zip`）。
+**Fullsun** 旗下个人多设备远程控制工具库，仓库内平行整理为两个版本目录：
+
+- **[`v2.2-sunlink/`](./v2.2-sunlink)（推荐 · 主力正式版 v2.2）**：Go 单文件常驻系统托盘电脑端（`SunLink-Host.exe`，空闲内存仅 ~8–15 MB，5 字节实时光标 + 96×96 增量推流） + 原生安卓/平板主控端（`SunLink.apk`，支持单行工具栏、全屏、中文输入法与实体 `Esc` 键）。
+  - 👉 **一键下载安装包**：前往右侧 **[Releases](../../releases/tag/v2.2.0)** 直接下载 `SunLink-Host.exe` 与 `SunLink.apk`！
+- **[`v1.1-web/`](./v1.1-web)（第一代 · Python 网页版 v1.1）**：基于 Python 3 + 浏览器打开即用的 PWA 网页版（含 `WinRemote-v1.1.zip`）。

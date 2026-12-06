@@ -100,8 +100,12 @@ func RunTray(port int, auth *AuthManager, onExit func()) {
 
 	t := &TrayApp{port: port, auth: auth, onExit: onExit}
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	clsName, _ := syscall.UTF16PtrFromString("WinRemoteTrayClass")
-	icon, _, _ := procLoadIconW.Call(0, uintptr(IDI_APP))
+	clsName, _ := syscall.UTF16PtrFromString("FullsunSunLinkTrayClass")
+	// Load embedded app icon (resource ID 1 from rsrc.syso), fallback to default IDI_APP
+	icon, _, _ := procLoadIconW.Call(hInst, 1)
+	if icon == 0 {
+		icon, _, _ = procLoadIconW.Call(0, uintptr(IDI_APP))
+	}
 
 	wc := wndClassExW{
 		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
@@ -112,7 +116,7 @@ func RunTray(port int, auth *AuthManager, onExit func()) {
 	}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-	winTitle, _ := syscall.UTF16PtrFromString("WinRemote Host")
+	winTitle, _ := syscall.UTF16PtrFromString("Fullsun SunLink Host")
 	hwnd, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(clsName)),
@@ -129,7 +133,7 @@ func RunTray(port int, auth *AuthManager, onExit func()) {
 		uCallbackMessage: WM_TRAYICON,
 		hIcon:            icon,
 	}
-	tip := fmt.Sprintf("WinRemote v%s (端口 %d)", AppVersion, port)
+	tip := fmt.Sprintf("SunLink v%s · Fullsun (端口 %d)", AppVersion, port)
 	if isRunningAsAdmin() {
 		tip += " [管理员]"
 	}
@@ -205,7 +209,7 @@ func (t *TrayApp) showMenu() {
 	appendMenuItem(hMenu, MF_SEPARATOR, 0, "")
 	appendMenuItem(hMenu, MF_STRING, IDM_REVOKE, "清除所有已信任设备")
 	appendMenuItem(hMenu, MF_SEPARATOR, 0, "")
-	appendMenuItem(hMenu, MF_STRING, IDM_EXIT, "退出 WinRemote")
+	appendMenuItem(hMenu, MF_STRING, IDM_EXIT, "退出 SunLink")
 
 	var pt winPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -235,8 +239,8 @@ func (t *TrayApp) showStatusDialog() {
 	trustedCount := len(t.auth.ListTrusted())
 
 	msg := fmt.Sprintf(
-		"WinRemote v%s 正在后台运行\n\n运行模式：%s\n当前内存占用：约 %.1f MB\n已信任设备：%d 台\n\n局域网访问地址：\n%s\n\n配合 SakuraFrp 时，在隧道中映射本地 127.0.0.1:%d 即可。",
+		"Fullsun SunLink v%s 正在后台运行\n\n运行模式：%s\n当前内存占用：约 %.1f MB\n已信任设备：%d 台\n\n局域网访问地址：\n%s\n\n配合 SakuraFrp 时，在隧道中映射本地 127.0.0.1:%d 即可。",
 		AppVersion, mode, memMB, trustedCount, strings.Join(lines, "\n"), t.port,
 	)
-	showInfoBox("WinRemote 状态信息", msg)
+	showInfoBox("SunLink · Fullsun 状态信息", msg)
 }

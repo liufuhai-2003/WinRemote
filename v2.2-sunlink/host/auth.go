@@ -180,7 +180,7 @@ func (a *AuthManager) promptHostApproval(req *PendingRequest) {
 		"有设备请求远程控制这台电脑：\n\n设备名称：%s\n来源地址：%s\n\n• 点击 [是(Y)]：允许并永久信任此设备（以后免确认直连）\n• 点击 [否(N)]：仅本次允许连接\n• 点击 [取消]：拒绝连接",
 		req.DeviceName, req.IP,
 	)
-	title := "WinRemote 远程连接授权"
+	title := "SunLink · Fullsun 远程连接授权"
 	msgPtr, _ := syscall.UTF16PtrFromString(msg)
 	titlePtr, _ := syscall.UTF16PtrFromString(title)
 
