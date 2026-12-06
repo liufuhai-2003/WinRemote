@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>WinRemote 远程控制</title>
+  <link rel="stylesheet" href="/css/style.css?v=7" />
+</head>
+<body>
+  <!-- Auth / Connection Screen -->
+  <section id="auth-screen" class="auth-screen">
+    <div class="auth-card">
+      <div class="brand-badge">WinRemote</div>
+      <h1>连接 Windows 电脑</h1>
+      <p id="host-subtitle" class="muted">正在检测目标主机...</p>
+
+      <div class="form-group">
+        <label for="device-name-input">本机名称（将显示在电脑端授权弹窗中）</label>
+        <input id="device-name-input" type="text" placeholder="例如：我的平板 / 我的手机" />
+      </div>
+
+      <button id="btn-connect" class="btn btn-primary btn-block">请求连接电脑</button>
+
+      <div id="auth-status" class="auth-status hidden">
+        <div class="spinner"></div>
+        <div id="auth-status-text">等待电脑端确认...</div>
+        <p class="auth-hint">在电脑弹窗中点击「允许并信任此设备」后，以后即可免确认直接连入。</p>
+      </div>
+
+      <div id="auth-error" class="auth-error hidden"></div>
+    </div>
+  </section>
+
+  <!-- Main Workspace -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="status-dot"></span>
+        <span id="connected-host" class="host-title">Windows</span>
+        <span id="trust-badge" class="badge hidden">已信任</span>
+      </div>
+      <nav class="nav-tabs">
+        <button class="nav-tab active" data-tab="desktop">🖥️ 桌面</button>
+        <button class="nav-tab" data-tab="files">📁 文件</button>
+        <button class="nav-tab" data-tab="terminal">⌨️ 终端</button>
+      </nav>
+      <div class="topbar-right">
+        <span id="sys-stats" class="sys-stats"></span>
+      </div>
+    </header>
+
+    <!-- Tab 1: Remote Desktop -->
+    <main id="tab-desktop" class="tab-panel active">
+      <div class="desktop-toolbar">
+        <div class="toolbar-group">
+          <button id="btn-mode-toggle" class="tool-btn active" title="仅影响手指触摸；外接鼠标/手写笔自动直控">👆 触控板</button>
+          <button id="btn-hide-cursor" class="tool-btn active" title="鼠标移入画面时隐藏平板本地光标，避免双光标重叠">🖱️ 隐本地光标</button>
+          <button id="btn-right-click" class="tool-btn">右键</button>
+          <button id="btn-dbl-click" class="tool-btn">双击</button>
+          <button id="btn-kbd-toggle" class="tool-btn">⌨️ 软键盘</button>
+          <button id="btn-clip-open" class="tool-btn">📋 剪贴板</button>
+          <button id="btn-release-keys" class="tool-btn" title="释放所有按住的按键与鼠标，防止卡键">🔄 释放卡键</button>
+        </div>
+        <div class="toolbar-group">
+          <span id="control-status-pill" class="control-pill">点击画面接管电脑键鼠</span>
+          <button id="btn-reconnect" class="tool-btn" title="重新连接远程桌面通道">🔌 重连</button>
+          <button id="btn-settings-toggle" class="tool-btn">⚙️ 画质</button>
+          <button id="btn-fullscreen" class="tool-btn">⛶ 全屏</button>
+        </div>
+      </div>
+
+      <div id="desktop-stage" class="desktop-stage">
+        <canvas id="desktop-canvas" tabindex="0"></canvas>
+        <input id="ime-proxy" class="ime-proxy" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <div id="desktop-overlay-msg" class="overlay-msg">正在连接远程画面...</div>
+      </div>
+
+      <!-- Virtual Keyboard & Hotkeys Drawer -->
+      <div id="kbd-drawer" class="kbd-drawer hidden">
+        <div class="kbd-input-row">
+          <input id="kbd-text-input" type="text" placeholder="输入中文或英文后点击发送（支持手机输入法）..." autocomplete="off" />
+          <button id="btn-send-text" class="btn btn-primary btn-sm">发送文字</button>
+          <button id="btn-send-enter" class="btn btn-secondary btn-sm">回车</button>
+          <button id="btn-send-bksp" class="btn btn-secondary btn-sm">退格</button>
+        </div>
+        <div class="hotkey-row">
+          <button class="key-chip" data-key="escape">Esc</button>
+          <button class="key-chip" data-key="tab">Tab</button>
+          <button class="key-chip" data-key="win">Win</button>
+          <button class="key-chip" data-key="delete">Del</button>
+          <button class="key-chip" data-hotkey="ctrl,c">Ctrl+C</button>
+          <button class="key-chip" data-hotkey="ctrl,v">Ctrl+V</button>
+          <button class="key-chip" data-hotkey="ctrl,z">Ctrl+Z</button>
+          <button class="key-chip" data-hotkey="ctrl,a">Ctrl+A</button>
+          <button class="key-chip" data-hotkey="alt,tab">Alt+Tab</button>
+          <button class="key-chip" data-hotkey="win,d">显示桌面</button>
+          <button class="key-chip" data-hotkey="alt,f4">Alt+F4</button>
+          <button class="key-chip" data-key="arrowup">↑</button>
+          <button class="key-chip" data-key="arrowdown">↓</button>
+          <button class="key-chip" data-key="arrowleft">←</button>
+          <button class="key-chip" data-key="arrowright">→</button>
+        </div>
+      </div>
+
+      <!-- Quality / Monitor Settings Popover -->
+      <div id="settings-popover" class="popover hidden">
+        <div class="popover-title">画面与显示器设置</div>
+        <div class="setting-row">
+          <label for="sel-monitor">显示器</label>
+          <select id="sel-monitor"></select>
+        </div>
+        <div class="setting-row">
+          <label for="sel-scale">分辨率缩放</label>
+          <select id="sel-scale">
+            <option value="0.5">50% (极速省流量)</option>
+            <option value="0.75" selected>75% (推荐均衡)</option>
+            <option value="1.0">100% (原画清晰)</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <label for="rng-quality">画质 (<span id="val-quality">65</span>%)</label>
+          <input id="rng-quality" type="range" min="30" max="90" step="5" value="65" />
+        </div>
+        <div class="setting-row">
+          <label for="sel-fps">目标帧率</label>
+          <select id="sel-fps">
+            <option value="10">10 FPS (省电)</option>
+            <option value="15" selected>15 FPS (流畅)</option>
+            <option value="24">24 FPS (高帧率)</option>
+            <option value="30">30 FPS (极速)</option>
+          </select>
+        </div>
+      </div>
+    </main>
+
+    <!-- Tab 2: File Manager -->
+    <main id="tab-files" class="tab-panel">
+      <div class="files-header">
+        <div id="drives-bar" class="drives-bar"></div>
+        <div class="files-path-bar">
+          <button id="btn-file-up" class="tool-btn">⬆️ 上级</button>
+          <input id="file-path-input" type="text" readonly />
+          <button id="btn-file-refresh" class="tool-btn">🔄</button>
+          <button id="btn-file-mkdir" class="tool-btn">➕ 新建文件夹</button>
+          <label class="tool-btn btn-upload-label">
+            ⬆️ 上传文件
+            <input id="file-upload-input" type="file" multiple hidden />
+          </label>
+        </div>
+        <div id="upload-progress" class="upload-progress hidden">
+          <div id="upload-progress-bar" class="upload-progress-bar"></div>
+          <span id="upload-progress-text">上传中...</span>
+        </div>
+      </div>
+      <div id="file-list" class="file-list"></div>
+    </main>
+
+    <!-- Tab 3: Remote Terminal -->
+    <main id="tab-terminal" class="tab-panel">
+      <div class="term-toolbar">
+        <div class="toolbar-group">
+          <select id="sel-shell" class="term-select">
+            <option value="powershell" selected>PowerShell</option>
+            <option value="cmd">CMD 命令提示符</option>
+          </select>
+          <button id="btn-term-restart" class="tool-btn">🔄 重启终端</button>
+          <button id="btn-term-clear" class="tool-btn">🧹 清屏</button>
+        </div>
+        <div class="toolbar-group quick-cmds">
+          <button class="key-chip term-quick" data-cmd="dir">dir</button>
+          <button class="key-chip term-quick" data-cmd="ipconfig">ipconfig</button>
+          <button class="key-chip term-quick" data-cmd="whoami">whoami</button>
+          <button class="key-chip term-quick" data-cmd="tasklist">tasklist</button>
+        </div>
+      </div>
+      <pre id="term-output" class="term-output"></pre>
+      <div class="term-input-bar">
+        <span class="term-prompt">&gt;</span>
+        <input id="term-input" type="text" placeholder="输入命令后按回车执行..." autocomplete="off" />
+        <button id="btn-term-send" class="btn btn-primary btn-sm">执行</button>
+      </div>
+    </main>
+  </div>
+
+  <!-- Clipboard Modal -->
+  <div id="clip-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>剪贴板同步</h3>
+        <button id="btn-clip-close" class="tool-btn">✕</button>
+      </div>
+      <textarea id="clip-textarea" rows="6" placeholder="这里可以读取电脑剪贴板，或者粘贴手机内容发送到电脑..."></textarea>
+      <div class="modal-actions">
+        <button id="btn-clip-pull" class="btn btn-secondary">从电脑读取</button>
+        <button id="btn-clip-push" class="btn btn-primary">发送到电脑剪贴板</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/js/app.js?v=7"></script>
+  <script src="/js/desktop.js?v=7"></script>
+  <script src="/js/files.js?v=7"></script>
+  <script src="/js/terminal.js?v=7"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+# Personal device trust tokens & local settings (never publish!)
+data/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# OS files
+.DS_Store
+Thumbs.db

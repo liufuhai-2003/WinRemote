@@ -1,0 +1,9 @@
+{
+  "name": "WinRemote 远程控制",
+  "short_name": "WinRemote",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0f172a",
+  "orientation": "any"
+}

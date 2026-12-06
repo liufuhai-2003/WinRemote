@@ -1,0 +1,326 @@
+package com.winremote.app
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
+import android.view.MotionEvent
+import android.view.PointerIcon
+import android.view.View
+import java.nio.ByteBuffer
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+/**
+ * Hardware-accelerated Remote Desktop View supporting:
+ * - Dirty-tile delta JPEG decoding (FrameType 0x01 full, 0x02 dirty tiles)
+ * - 1:1 external mouse & stylus tracking with hidden Android local cursor
+ * - Finger touch (Trackpad mode + Direct Touch mode)
+ */
+class DesktopView(context: Context) : View(context) {
+
+    interface InputListener {
+        fun onMoveAbs(nx: Float, ny: Float)
+        fun onMoveRel(dx: Int, dy: Int)
+        fun onMouseBtn(button: String, action: String, nx: Float? = null, ny: Float? = null)
+        fun onWheel(dy: Int, dx: Int = 0)
+        fun onFrameRendered()
+    }
+
+    var inputListener: InputListener? = null
+    var trackpadMode: Boolean = true
+    var hideLocalCursor: Boolean = true
+        set(value) {
+            field = value
+            updatePointerIcon()
+        }
+
+    private val bitmapLock = Any()
+    private var frameBitmap: Bitmap? = null
+    private var frameCanvas: Canvas? = null
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val dstRect = RectF()
+    private val srcRect = Rect()
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    // Touch state
+    private var touchCount = 0
+    private var startX = 0f
+    private var startY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var moved = false
+    private var twoFingerMoved = false
+    private var touchStartTime = 0L
+    private var longPressed = false
+    private val longPressRunnable = Runnable {
+        if (!moved && !trackpadMode && touchCount == 1) {
+            longPressed = true
+            inputListener?.onMouseBtn("right", "click")
+        }
+    }
+
+    // External mouse state
+    private var lastHoverSent = 0L
+    private var activeMouseButton: String? = null
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+        setBackgroundColor(Color.parseColor("#020617"))
+        updatePointerIcon()
+    }
+
+    private fun updatePointerIcon() {
+        pointerIcon = if (hideLocalCursor) {
+            PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+        } else {
+            PointerIcon.getSystemIcon(context, PointerIcon.TYPE_ARROW)
+        }
+    }
+
+    /** Decode a binary frame packet from WinRemote v2 Go host (called on OkHttp background thread). */
+    fun applyBinaryPacket(bytes: ByteArray) {
+        if (bytes.size < 5) return
+        val buf = ByteBuffer.wrap(bytes)
+        val frameType = buf.get().toInt() and 0xFF
+        val w = buf.short.toInt() and 0xFFFF
+        val h = buf.short.toInt() and 0xFFFF
+        if (w <= 0 || h <= 0) return
+
+        synchronized(bitmapLock) {
+            if (frameBitmap == null || frameBitmap!!.width != w || frameBitmap!!.height != h) {
+                frameBitmap?.recycle()
+                frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                frameCanvas = Canvas(frameBitmap!!)
+            }
+
+            if (frameType == 0x01) {
+                val bmp = BitmapFactory.decodeByteArray(bytes, 5, bytes.size - 5) ?: return
+                frameCanvas?.drawBitmap(bmp, 0f, 0f, null)
+                bmp.recycle()
+            } else if (frameType == 0x02) {
+                if (bytes.size < 7) return
+                val count = buf.short.toInt() and 0xFFFF
+                var pos = 7
+                for (i in 0 until count) {
+                    if (pos + 12 > bytes.size) break
+                    val tx = ((bytes[pos].toInt() and 0xFF) shl 8) or (bytes[pos + 1].toInt() and 0xFF)
+                    val ty = ((bytes[pos + 2].toInt() and 0xFF) shl 8) or (bytes[pos + 3].toInt() and 0xFF)
+                    val tLen = ((bytes[pos + 8].toInt() and 0xFF) shl 24) or
+                        ((bytes[pos + 9].toInt() and 0xFF) shl 16) or
+                        ((bytes[pos + 10].toInt() and 0xFF) shl 8) or
+                        (bytes[pos + 11].toInt() and 0xFF)
+                    pos += 12
+                    if (tLen <= 0 || pos + tLen > bytes.size) break
+                    val tileBmp = BitmapFactory.decodeByteArray(bytes, pos, tLen)
+                    if (tileBmp != null) {
+                        frameCanvas?.drawBitmap(tileBmp, tx.toFloat(), ty.toFloat(), null)
+                        tileBmp.recycle()
+                    }
+                    pos += tLen
+                }
+            }
+        }
+
+        postInvalidate()
+        inputListener?.onFrameRendered()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        synchronized(bitmapLock) {
+            val bmp = frameBitmap ?: return
+            val vw = width.toFloat()
+            val vh = height.toFloat()
+            val bw = bmp.width.toFloat()
+            val bh = bmp.height.toFloat()
+            if (vw <= 0f || vh <= 0f || bw <= 0f || bh <= 0f) return
+
+            val scale = minOf(vw / bw, vh / bh)
+            val dw = bw * scale
+            val dh = bh * scale
+            val left = (vw - dw) / 2f
+            val top = (vh - dh) / 2f
+            dstRect.set(left, top, left + dw, top + dh)
+            srcRect.set(0, 0, bmp.width, bmp.height)
+            canvas.drawBitmap(bmp, srcRect, dstRect, paint)
+        }
+    }
+
+    private fun toNorm(x: Float, y: Float): Pair<Float, Float>? {
+        if (dstRect.width() <= 0f || dstRect.height() <= 0f) return null
+        val nx = ((x - dstRect.left) / dstRect.width()).coerceIn(0f, 1f)
+        val ny = ((y - dstRect.top) / dstRect.height()).coerceIn(0f, 1f)
+        return Pair(nx, ny)
+    }
+
+    // External mouse hover & scroll wheel
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        val tool = event.getToolType(0)
+        if (tool == MotionEvent.TOOL_TYPE_MOUSE || tool == MotionEvent.TOOL_TYPE_STYLUS) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_HOVER_MOVE -> {
+                    val now = System.currentTimeMillis()
+                    if (now - lastHoverSent >= 14) {
+                        lastHoverSent = now
+                        toNorm(event.x, event.y)?.let { (nx, ny) ->
+                            inputListener?.onMoveAbs(nx, ny)
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_SCROLL -> {
+                    val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                    val dy = (vScroll * 120f).roundToInt()
+                    val dx = (hScroll * 120f).roundToInt()
+                    if (dy != 0 || dx != 0) {
+                        inputListener?.onWheel(dy, dx)
+                    }
+                    return true
+                }
+            }
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
+    // External mouse clicks/drag + finger touch (Trackpad / Direct Touch)
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        requestFocus()
+        val tool = event.getToolType(0)
+        if (tool == MotionEvent.TOOL_TYPE_MOUSE || tool == MotionEvent.TOOL_TYPE_STYLUS) {
+            return handleExternalMouseTouch(event)
+        }
+        return handleFingerTouch(event)
+    }
+
+    private fun handleExternalMouseTouch(event: MotionEvent): Boolean {
+        val norm = toNorm(event.x, event.y)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val btn = when {
+                    (event.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> "right"
+                    (event.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> "middle"
+                    else -> "left"
+                }
+                activeMouseButton = btn
+                if (norm != null) {
+                    inputListener?.onMouseBtn(btn, "down", norm.first, norm.second)
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val now = System.currentTimeMillis()
+                if (now - lastHoverSent >= 14 && norm != null) {
+                    lastHoverSent = now
+                    inputListener?.onMoveAbs(norm.first, norm.second)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val btn = activeMouseButton ?: "left"
+                activeMouseButton = null
+                inputListener?.onMouseBtn(btn, "up")
+                return true
+            }
+        }
+        return true
+    }
+
+    private fun handleFingerTouch(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                uiHandler.removeCallbacks(longPressRunnable)
+                touchCount = 1
+                moved = false
+                twoFingerMoved = false
+                longPressed = false
+                touchStartTime = System.currentTimeMillis()
+                startX = event.x
+                startY = event.y
+                lastX = event.x
+                lastY = event.y
+                if (!trackpadMode) {
+                    toNorm(event.x, event.y)?.let { (nx, ny) ->
+                        inputListener?.onMoveAbs(nx, ny)
+                    }
+                    uiHandler.postDelayed(longPressRunnable, 550)
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                uiHandler.removeCallbacks(longPressRunnable)
+                if (event.pointerCount == 2) {
+                    touchCount = 2
+                    lastX = (event.getX(0) + event.getX(1)) / 2f
+                    lastY = (event.getY(0) + event.getY(1)) / 2f
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount == 1 && touchCount == 1) {
+                    val dx = event.x - lastX
+                    val dy = event.y - lastY
+                    if (hypot((event.x - startX).toDouble(), (event.y - startY).toDouble()) > 10.0) {
+                        moved = true
+                        uiHandler.removeCallbacks(longPressRunnable)
+                    }
+                    lastX = event.x
+                    lastY = event.y
+                    if (trackpadMode) {
+                        val sens = 1.6f
+                        inputListener?.onMoveRel((dx * sens).roundToInt(), (dy * sens).roundToInt())
+                    } else {
+                        toNorm(event.x, event.y)?.let { (nx, ny) ->
+                            inputListener?.onMoveAbs(nx, ny)
+                        }
+                    }
+                } else if (event.pointerCount == 2) {
+                    val cy = (event.getY(0) + event.getY(1)) / 2f
+                    val dy = cy - lastY
+                    if (abs(dy) > 6f) {
+                        twoFingerMoved = true
+                        inputListener?.onWheel((dy * 3.5f).roundToInt())
+                        lastY = cy
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                uiHandler.removeCallbacks(longPressRunnable)
+                val dt = System.currentTimeMillis() - touchStartTime
+                if (touchCount == 2 && !twoFingerMoved && dt < 350) {
+                    inputListener?.onMouseBtn("right", "click")
+                } else if (touchCount == 1 && !moved && !longPressed && dt < 350) {
+                    if (trackpadMode) {
+                        inputListener?.onMouseBtn("left", "click")
+                    } else {
+                        toNorm(startX, startY)?.let { (nx, ny) ->
+                            inputListener?.onMouseBtn("left", "click", nx, ny)
+                        }
+                    }
+                }
+                touchCount = 0
+                return true
+            }
+        }
+        return true
+    }
+
+    fun releaseBitmap() {
+        synchronized(bitmapLock) {
+            frameBitmap?.recycle()
+            frameBitmap = null
+            frameCanvas = null
+        }
+    }
+}
