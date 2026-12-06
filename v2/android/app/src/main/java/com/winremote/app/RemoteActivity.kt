@@ -13,10 +13,16 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -27,6 +33,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.Request
@@ -47,13 +56,26 @@ class RemoteActivity : AppCompatActivity() {
     private lateinit var sessionToken: String
     private lateinit var hostName: String
 
+    // Single unified compact top bar + Fullscreen exit button
+    private lateinit var topBarScroll: HorizontalScrollView
+    private lateinit var desktopToolsGroup: LinearLayout
+    private lateinit var btnExitFullscreen: Button
+    private var isFullscreen = false
+
+    // Tab buttons for visual active state
+    private lateinit var tabBtnDesktop: Button
+    private lateinit var tabBtnFiles: Button
+    private lateinit var tabBtnTerminal: Button
+
     private lateinit var desktopView: DesktopView
     private lateinit var statusLabel: TextView
     private lateinit var kbdBar: LinearLayout
     private lateinit var imeInput: EditText
+    private lateinit var imeProxy: EditText // Invisible hardware-keyboard Chinese IME bridge!
+    private var suppressProxyWatcher = false
 
     // Panels
-    private lateinit var panelDesktop: LinearLayout
+    private lateinit var panelDesktop: FrameLayout
     private lateinit var panelFiles: LinearLayout
     private lateinit var panelTerminal: LinearLayout
 
@@ -73,9 +95,9 @@ class RemoteActivity : AppCompatActivity() {
     // Desktop WS
     private var desktopWs: WebSocket? = null
     private var monitorId = 0
-    private var scale = 0.80
-    private var quality = 65
-    private var fps = 20
+    private var scale = 0.75
+    private var quality = 60
+    private var fps = 24
     private var desktopPaused = false
     private var monitors = mutableListOf<Pair<Int, String>>()
 
@@ -96,37 +118,102 @@ class RemoteActivity : AppCompatActivity() {
         sessionToken = intent.getStringExtra("session_token") ?: ""
 
         buildUI()
+        focusImeProxy()
         connectDesktopWS()
     }
 
     private fun buildUI() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val outerFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0B1120"))
         }
 
-        // Top Bar
-        val topBar = LinearLayout(this).apply {
+        val mainCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // --- Unified Single-Row Top Bar (Scrollable on phones, fits 1 line on tablets!) ---
+        topBarScroll = HorizontalScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#131C31"))
+            isHorizontalScrollBarEnabled = false
+        }
+        val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#131C31"))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
         }
 
         statusLabel = TextView(this).apply {
             text = "● $hostName"
             setTextColor(Color.parseColor("#4ADE80"))
             textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(0, 0, dp(8), 0)
         }
-        topBar.addView(statusLabel)
+        topRow.addView(statusLabel)
 
-        topBar.addView(makeChip("🖥️桌面", "#2563EB") { switchTab("desktop") })
-        topBar.addView(makeChip("📁文件", "#1E293B") { switchTab("files") })
-        topBar.addView(makeChip("⌨️终端", "#1E293B") { switchTab("terminal") })
-        topBar.addView(makeChip("✕", "#7F1D1D") { finish() })
-        root.addView(topBar)
+        tabBtnDesktop = makeChip("🖥️桌面", "#2563EB") { switchTab("desktop") }
+        tabBtnFiles = makeChip("📁文件", "#1E293B") { switchTab("files") }
+        tabBtnTerminal = makeChip("⌨️终端", "#1E293B") { switchTab("terminal") }
+        topRow.addView(tabBtnDesktop)
+        topRow.addView(tabBtnFiles)
+        topRow.addView(tabBtnTerminal)
 
+        // Desktop-specific controls placed right in the SAME single row!
+        desktopToolsGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        desktopToolsGroup.addView(makeChip("⛶全屏", "#1E293B") { setFullscreenMode(true) })
+
+        lateinit var cursorBtn: Button
+        cursorBtn = makeChip("🖱️双光标", "#1D4ED8") {
+            desktopView.hideLocalCursor = !desktopView.hideLocalCursor
+            cursorBtn.text = if (desktopView.hideLocalCursor) "🖱️单光标" else "🖱️双光标"
+            cursorBtn.background = chipBg(if (desktopView.hideLocalCursor) "#1E293B" else "#1D4ED8")
+            focusImeProxy()
+        }
+        desktopToolsGroup.addView(cursorBtn)
+
+        lateinit var modeBtn: Button
+        modeBtn = makeChip("👆触控板", "#1D4ED8") {
+            desktopView.trackpadMode = !desktopView.trackpadMode
+            modeBtn.text = if (desktopView.trackpadMode) "👆触控板" else "🎯直触"
+            modeBtn.background = chipBg(if (desktopView.trackpadMode) "#1D4ED8" else "#1E293B")
+            focusImeProxy()
+        }
+        desktopToolsGroup.addView(modeBtn)
+
+        desktopToolsGroup.addView(makeChip("右键", "#1E293B") { sendMouseBtn("right", "click"); focusImeProxy() })
+        desktopToolsGroup.addView(makeChip("双击", "#1E293B") { sendMouseBtn("left", "dblclick"); focusImeProxy() })
+        desktopToolsGroup.addView(makeChip("Esc", "#1E293B") { sendKey("escape"); focusImeProxy() })
+        desktopToolsGroup.addView(makeChip("⌨️软键盘", "#1E293B") {
+            kbdBar.visibility = if (kbdBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            if (kbdBar.visibility == View.VISIBLE) {
+                imeInput.requestFocus()
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.showSoftInput(imeInput, InputMethodManager.SHOW_IMPLICIT)
+            } else {
+                focusImeProxy()
+            }
+        })
+        desktopToolsGroup.addView(makeChip("📋剪贴板", "#1E293B") { openClipboardDialog() })
+        desktopToolsGroup.addView(makeChip("⚙️画质", "#1E293B") { openSettingsDialog() })
+        desktopToolsGroup.addView(makeChip("🔄释键", "#1E293B") {
+            sendDesktopJson(JSONObject().put("type", "release_all"))
+            toast("已释放所有按键")
+            focusImeProxy()
+        })
+
+        topRow.addView(desktopToolsGroup)
+        topRow.addView(makeChip("✕", "#7F1D1D") { finish() })
+        topBarScroll.addView(topRow)
+        mainCol.addView(topBarScroll)
+
+        // Content container
         val content = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -138,47 +225,101 @@ class RemoteActivity : AppCompatActivity() {
         content.addView(panelDesktop)
         content.addView(panelFiles)
         content.addView(panelTerminal)
-        root.addView(content)
+        mainCol.addView(content)
+        outerFrame.addView(mainCol)
 
-        setContentView(root)
+        // Floating translucent "Exit Fullscreen" pill in top-right corner (only visible in Fullscreen!)
+        btnExitFullscreen = Button(this).apply {
+            text = "↙ 退出全屏"
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#990F172A"))
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Color.parseColor("#6660A5FA"))
+            }
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(10)
+                rightMargin = dp(10)
+            }
+            visibility = View.GONE
+            setOnClickListener { setFullscreenMode(false) }
+        }
+        outerFrame.addView(btnExitFullscreen)
+
+        setContentView(outerFrame)
     }
 
-    private fun buildDesktopPanel(): LinearLayout {
-        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun setFullscreenMode(enable: Boolean) {
+        isFullscreen = enable
+        topBarScroll.visibility = if (enable) View.GONE else View.VISIBLE
+        btnExitFullscreen.visibility = if (enable) View.VISIBLE else View.GONE
 
-        // Compact tool strip
-        val toolScroll = HorizontalScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0F172A"))
-            isHorizontalScrollBarEnabled = false
+        WindowCompat.setDecorFitsSystemWindows(window, !enable)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        if (enable) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
         }
-        val tools = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+        focusImeProxy()
+    }
+
+    private fun buildDesktopPanel(): FrameLayout {
+        val frame = FrameLayout(this)
+
+        // Invisible 1x1 EditText that gives Xiaomi Pad's physical keyboard a real Android InputConnection
+        // so Chinese Pinyin IME candidate bar works natively on the remote desktop!
+        imeProxy = EditText(this).apply {
+            layoutParams = FrameLayout.LayoutParams(1, 1)
+            alpha = 0f
+            isFocusable = true
+            isFocusableInTouchMode = true
+            showSoftInputOnFocus = false // Suppress virtual keyboard popup on finger tap!
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
+
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (suppressProxyWatcher || s == null || s.isEmpty()) return
+                    // Wait while Chinese IME is still composing pinyin!
+                    if (BaseInputConnection.getComposingSpanStart(s) != -1) return
+
+                    val committed = s.toString()
+                    suppressProxyWatcher = true
+                    s.clear()
+                    suppressProxyWatcher = false
+
+                    if (committed.isNotEmpty()) {
+                        sendDesktopJson(JSONObject().put("type", "text").put("text", committed))
+                    }
+                }
+            })
+        }
+        frame.addView(imeProxy)
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
 
-        lateinit var modeBtn: Button
-        modeBtn = makeChip("👆触控板", "#1D4ED8") {
-            desktopView.trackpadMode = !desktopView.trackpadMode
-            modeBtn.text = if (desktopView.trackpadMode) "👆触控板" else "🎯直触"
-        }
-        tools.addView(modeBtn)
-        tools.addView(makeChip("右键", "#1E293B") { sendMouseBtn("right", "click") })
-        tools.addView(makeChip("双击", "#1E293B") { sendMouseBtn("left", "dblclick") })
-        tools.addView(makeChip("Esc", "#1E293B") { sendKey("escape") })
-        tools.addView(makeChip("⌨️输入", "#1E293B") {
-            kbdBar.visibility = if (kbdBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            if (kbdBar.visibility == View.VISIBLE) imeInput.requestFocus()
-        })
-        tools.addView(makeChip("📋剪贴板", "#1E293B") { openClipboardDialog() })
-        tools.addView(makeChip("⚙️画质", "#1E293B") { openSettingsDialog() })
-        tools.addView(makeChip("🔄释键", "#1E293B") {
-            sendDesktopJson(JSONObject().put("type", "release_all"))
-            toast("已释放所有按键")
-        })
-        toolScroll.addView(tools)
-        wrap.addView(toolScroll)
-
-        // Desktop Canvas
         desktopView = DesktopView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             inputListener = object : DesktopView.InputListener {
@@ -201,11 +342,16 @@ class RemoteActivity : AppCompatActivity() {
                 override fun onFrameRendered() {
                     sendDesktopJson(JSONObject().put("type", "ack"))
                 }
+                override fun onCanvasInteracted() {
+                    if (kbdBar.visibility != View.VISIBLE) {
+                        focusImeProxy()
+                    }
+                }
             }
         }
-        wrap.addView(desktopView)
+        col.addView(desktopView)
 
-        // Collapsible Chinese IME + Hotkey Drawer
+        // Optional On-Screen Soft Keyboard & Hotkey Drawer (for phone use without physical keyboard)
         kbdBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#131C31"))
@@ -214,7 +360,7 @@ class RemoteActivity : AppCompatActivity() {
         }
         val inputRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         imeInput = EditText(this).apply {
-            hint = "输入中文/英文发送至电脑..."
+            hint = "手机软键盘输入中文/英文..."
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
             textSize = 14f
@@ -254,9 +400,22 @@ class RemoteActivity : AppCompatActivity() {
         }
         hkScroll.addView(hkRow)
         kbdBar.addView(hkScroll)
-        wrap.addView(kbdBar)
+        col.addView(kbdBar)
 
-        return wrap
+        frame.addView(col)
+        return frame
+    }
+
+    private fun focusImeProxy() {
+        if (::imeProxy.isInitialized && panelDesktop.visibility == View.VISIBLE) {
+            imeProxy.requestFocus()
+        }
+    }
+
+    private fun isImeComposing(): Boolean {
+        if (!::imeProxy.isInitialized) return false
+        val editable = imeProxy.text ?: return false
+        return BaseInputConnection.getComposingSpanStart(editable) != -1
     }
 
     private fun buildFilesPanel(): LinearLayout {
@@ -342,39 +501,56 @@ class RemoteActivity : AppCompatActivity() {
         panelDesktop.visibility = if (tab == "desktop") View.VISIBLE else View.GONE
         panelFiles.visibility = if (tab == "files") View.VISIBLE else View.GONE
         panelTerminal.visibility = if (tab == "terminal") View.VISIBLE else View.GONE
+        desktopToolsGroup.visibility = if (tab == "desktop") View.VISIBLE else View.GONE
+
+        tabBtnDesktop.background = chipBg(if (tab == "desktop") "#2563EB" else "#1E293B")
+        tabBtnFiles.background = chipBg(if (tab == "files") "#2563EB" else "#1E293B")
+        tabBtnTerminal.background = chipBg(if (tab == "terminal") "#2563EB" else "#1E293B")
 
         desktopPaused = tab != "desktop"
         sendDesktopConfig()
+        if (tab == "desktop") focusImeProxy()
         if (tab == "files" && currentDir.isBlank()) loadDrives()
         if (tab == "terminal" && termWs == null) connectTerminalWS()
     }
 
-    // --- Native Hardware Keyboard Interception (Fixes Esc & shortcuts on Xiaomi Pad!) ---
+    // --- Hardware Keyboard + Native Chinese IME Coexistence ---
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (panelDesktop.visibility == View.VISIBLE && currentFocus != imeInput) {
+            // Ensure imeProxy holds focus so Chinese IME stays active for physical keyboard
+            if (currentFocus != imeProxy) {
+                imeProxy.requestFocus()
+            }
+
+            // While Chinese IME is actively composing pinyin, let the tablet's IME handle
+            // candidate selection (Space, 1-9, Backspace, Enter, Arrows, Esc) naturally!
+            if (isImeComposing()) {
+                return super.dispatchKeyEvent(event)
+            }
+
             if (event.action == KeyEvent.ACTION_DOWN) {
                 val keyCode = event.keyCode
-                // Native Escape interception — exits Windows screenshots 100% reliably!
+                // Native Escape interception when not composing pinyin -> exits Windows screenshots!
                 if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
                     sendKey("escape")
                     return true
                 }
-                if (keyCode == KeyEvent.KEYCODE_CTRL_LEFT || keyCode == KeyEvent.KEYCODE_CTRL_RIGHT ||
-                    keyCode == KeyEvent.KEYCODE_ALT_LEFT || keyCode == KeyEvent.KEYCODE_ALT_RIGHT ||
-                    keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT ||
-                    keyCode == KeyEvent.KEYCODE_META_LEFT || keyCode == KeyEvent.KEYCODE_META_RIGHT
-                ) {
-                    return true
-                }
 
-                val mapped = mapSpecialKey(keyCode)
+                // Hotkey combos with Ctrl / Alt / Meta -> atomic hotkey to Windows
                 if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
+                    if (keyCode == KeyEvent.KEYCODE_CTRL_LEFT || keyCode == KeyEvent.KEYCODE_CTRL_RIGHT ||
+                        keyCode == KeyEvent.KEYCODE_ALT_LEFT || keyCode == KeyEvent.KEYCODE_ALT_RIGHT ||
+                        keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT ||
+                        keyCode == KeyEvent.KEYCODE_META_LEFT || keyCode == KeyEvent.KEYCODE_META_RIGHT
+                    ) {
+                        return super.dispatchKeyEvent(event)
+                    }
                     val keys = mutableListOf<String>()
                     if (event.isCtrlPressed) keys.add("ctrl")
                     if (event.isAltPressed) keys.add("alt")
                     if (event.isShiftPressed) keys.add("shift")
                     if (event.isMetaPressed) keys.add("win")
-                    val mainKey = mapped ?: event.unicodeChar.takeIf { it > 0 }?.toChar()?.toString()
+                    val mainKey = mapSpecialKey(keyCode) ?: keyCodeToAsciiName(keyCode)
                     if (mainKey != null) {
                         keys.add(mainKey)
                         sendHotkey(keys)
@@ -382,14 +558,12 @@ class RemoteActivity : AppCompatActivity() {
                     }
                 }
 
-                if (mapped != null) {
-                    sendKey(mapped)
-                    return true
-                }
-
-                val ch = event.unicodeChar
-                if (ch > 0 && !Character.isISOControl(ch)) {
-                    sendDesktopJson(JSONObject().put("type", "text").put("text", String(Character.toChars(ch))))
+                // Special non-printable keys (Enter, Backspace, Tab, Arrows, Delete, F1-F12)
+                // Note: Space & printable letters/numbers are NOT intercepted here so they flow
+                // into imeProxy for Chinese Pinyin IME & English input!
+                val special = mapNonPrintableSpecialKey(keyCode)
+                if (special != null) {
+                    sendKey(special)
                     return true
                 }
             } else if (event.action == KeyEvent.ACTION_UP && event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
@@ -399,13 +573,21 @@ class RemoteActivity : AppCompatActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    private fun mapSpecialKey(code: Int): String? = when (code) {
+    private fun keyCodeToAsciiName(code: Int): String? {
+        if (code in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
+            return ('a' + (code - KeyEvent.KEYCODE_A)).toString()
+        }
+        if (code in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
+            return ('0' + (code - KeyEvent.KEYCODE_0)).toString()
+        }
+        return null
+    }
+
+    private fun mapNonPrintableSpecialKey(code: Int): String? = when (code) {
         KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "enter"
         KeyEvent.KEYCODE_DEL -> "backspace"
         KeyEvent.KEYCODE_FORWARD_DEL -> "delete"
         KeyEvent.KEYCODE_TAB -> "tab"
-        KeyEvent.KEYCODE_ESCAPE -> "escape"
-        KeyEvent.KEYCODE_SPACE -> "space"
         KeyEvent.KEYCODE_DPAD_UP -> "arrowup"
         KeyEvent.KEYCODE_DPAD_DOWN -> "arrowdown"
         KeyEvent.KEYCODE_DPAD_LEFT -> "arrowleft"
@@ -429,6 +611,9 @@ class RemoteActivity : AppCompatActivity() {
         KeyEvent.KEYCODE_F12 -> "f12"
         else -> null
     }
+
+    private fun mapSpecialKey(code: Int): String? =
+        if (code == KeyEvent.KEYCODE_SPACE) "space" else mapNonPrintableSpecialKey(code)
 
     // --- Desktop WebSocket ---
     private fun wsBase(): String = baseUrl.replaceFirst("^http://".toRegex(), "ws://")
@@ -519,9 +704,9 @@ class RemoteActivity : AppCompatActivity() {
     // --- Settings & Clipboard Dialogs ---
     private fun openSettingsDialog() {
         val items = mutableListOf<String>()
-        items.add("画质：高清 (85% / 24FPS)")
-        items.add("画质：均衡推荐 (65% / 20FPS)")
-        items.add("画质：极速省流量 (45% / 15FPS)")
+        items.add("画质：高清 (90%缩放 / 80画质 / 24FPS)")
+        items.add("画质：均衡低延迟 (75%缩放 / 60画质 / 24FPS)")
+        items.add("画质：极速超低延迟 (55%缩放 / 45画质 / 24FPS)")
         for ((id, name) in monitors) {
             items.add("切换显示器：$name [$id]")
         }
@@ -530,8 +715,8 @@ class RemoteActivity : AppCompatActivity() {
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> { scale = 0.90; quality = 80; fps = 24 }
-                    1 -> { scale = 0.80; quality = 65; fps = 20 }
-                    2 -> { scale = 0.60; quality = 45; fps = 15 }
+                    1 -> { scale = 0.75; quality = 60; fps = 24 }
+                    2 -> { scale = 0.55; quality = 45; fps = 24 }
                     else -> {
                         val mIdx = which - 3
                         if (mIdx in monitors.indices) monitorId = monitors[mIdx].first
@@ -539,7 +724,8 @@ class RemoteActivity : AppCompatActivity() {
                 }
                 sendDesktopConfig()
                 toast("已应用画面设置")
-            }.show()
+                focusImeProxy()
+            }.setOnDismissListener { focusImeProxy() }.show()
     }
 
     private fun openClipboardDialog() {
@@ -581,6 +767,7 @@ class RemoteActivity : AppCompatActivity() {
                 toast("已复制到平板/手机剪贴板")
             }
             .setNegativeButton("关闭", null)
+            .setOnDismissListener { focusImeProxy() }
             .show()
     }
 
@@ -761,25 +948,27 @@ class RemoteActivity : AppCompatActivity() {
         termWs?.send(JSONObject().put("type", "input").put("data", cmd).toString())
     }
 
+    private fun chipBg(bgHex: String) = GradientDrawable().apply {
+        setColor(Color.parseColor(bgHex))
+        cornerRadius = dp(7).toFloat()
+    }
+
     private fun makeChip(label: String, bgHex: String, onClick: () -> Unit): Button {
         return Button(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            textSize = 12f
+            textSize = 11.5f
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor(bgHex))
-                cornerRadius = dp(8).toFloat()
-            }
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = chipBg(bgHex)
+            setPadding(dp(9), dp(5), dp(9), dp(5))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(6) }
+            ).apply { rightMargin = dp(5) }
             setOnClickListener { onClick() }
         }
     }

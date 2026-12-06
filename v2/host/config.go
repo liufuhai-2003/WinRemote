@@ -14,7 +14,7 @@ import (
 
 const (
 	DefaultPort = 8765
-	AppVersion  = "2.0.0"
+	AppVersion  = "2.1.0"
 	AutoRunKey  = `Software\Microsoft\Windows\CurrentVersion\Run`
 	AutoRunName = "WinRemoteHost"
 )

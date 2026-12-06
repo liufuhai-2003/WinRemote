@@ -389,15 +389,42 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 
 	var cfgMu sync.Mutex
 	monitorID := 0
-	scale := 0.8
-	quality := 65
-	fps := 20
+	scale := 0.75
+	quality := 60
+	fps := 24
 	paused := false
 	forceFull := true
 
-	ackCh := make(chan struct{}, 1)
+	// 2-frame sliding window pipeline: cuts RTT stall latency in half without bufferbloat
+	ackCh := make(chan struct{}, 2)
+	ackCh <- struct{}{}
 	ackCh <- struct{}{}
 	stopCh := make(chan struct{})
+
+	// Fast 40Hz cursor stream goroutine (5-byte packets, zero JPEG overhead!)
+	go func() {
+		var lastCX, lastCY int32 = -99999, -99999
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				cfgMu.Lock()
+				mID, p := monitorID, paused
+				cfgMu.Unlock()
+				if p {
+					continue
+				}
+				if cpkt := CaptureCursorPacket(mID, &lastCX, &lastCY); cpkt != nil {
+					if err := safeWriteBin(cpkt); err != nil {
+						return
+					}
+				}
+			}
+		}
+	}()
 
 	// Streaming goroutine
 	go func() {

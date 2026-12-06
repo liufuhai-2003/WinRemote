@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	FrameTypeFull  = 0x01
-	FrameTypeTiles = 0x02
-	TileSize       = 96
+	FrameTypeFull   = 0x01
+	FrameTypeTiles  = 0x02
+	FrameTypeCursor = 0x03
+	TileSize        = 96
 
 	SRCCOPY             = 0x00CC0020
 	DIB_RGB_COLORS      = 0
@@ -284,16 +285,6 @@ func (s *ScreenCapturer) CaptureDelta(monitorID int, scale float64, quality int,
 		return nil, fmt.Errorf("GetDIBits failed")
 	}
 
-	// Draw crisp cursor directly onto BGRA buffer
-	var pt winPoint
-	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r != 0 {
-		rx := int(pt.X) - left
-		ry := int(pt.Y) - top
-		if rx >= 0 && ry >= 0 && rx < width && ry < height {
-			drawCursorBGRA(s.rawBGRA, width, height, rx, ry)
-		}
-	}
-
 	outW := int(float64(width) * scale)
 	outH := int(float64(height) * scale)
 	if outW < 1 {
@@ -452,49 +443,40 @@ func hashTile(img *image.RGBA, x0, y0, maxW, maxH int) uint32 {
 	return h.Sum32()
 }
 
-// Simple 14x18 crisp white arrow with black border drawn onto BGRA buffer.
-var cursorMask = []string{
-	"X.............",
-	"XX............",
-	"XOX...........",
-	"XOOX..........",
-	"XOOOX.........",
-	"XOOOOX........",
-	"XOOOOOX.......",
-	"XOOOOOOX......",
-	"XOOOOOOOX.....",
-	"XOOOOOOOOX....",
-	"XOOOOOOOOOX...",
-	"XOOOOOOXXXXX..",
-	"XOOOXOOX......",
-	"XOOX.XOOX.....",
-	"XOX..XOOX.....",
-	"XX....XOOX....",
-	"X.....XOOX....",
-	".......XX.....",
-}
-
-func drawCursorBGRA(buf []byte, w, h, cx, cy int) {
-	for dy, row := range cursorMask {
-		py := cy + dy
-		if py < 0 || py >= h {
-			continue
-		}
-		for dx := 0; dx < len(row); dx++ {
-			ch := row[dx]
-			if ch == '.' {
-				continue
-			}
-			px := cx + dx
-			if px < 0 || px >= w {
-				continue
-			}
-			off := (py*w + px) * 4
-			if ch == 'X' {
-				buf[off], buf[off+1], buf[off+2] = 0, 0, 0
-			} else {
-				buf[off], buf[off+1], buf[off+2] = 255, 255, 255
-			}
-		}
+// CaptureCursorPacket returns a 5-byte cursor position packet [0x03][nx_u16][ny_u16] (0..65535)
+// if the cursor moved since lastX/lastY, or nil if unchanged.
+func CaptureCursorPacket(monitorID int, lastX, lastY *int32) []byte {
+	var pt winPoint
+	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r == 0 {
+		return nil
 	}
+	if pt.X == *lastX && pt.Y == *lastY {
+		return nil
+	}
+	*lastX = pt.X
+	*lastY = pt.Y
+
+	left, top, width, height := GetMonitorRect(monitorID)
+	if width <= 1 || height <= 1 {
+		return nil
+	}
+	rx := int(pt.X) - left
+	ry := int(pt.Y) - top
+	if rx < 0 {
+		rx = 0
+	} else if rx >= width {
+		rx = width - 1
+	}
+	if ry < 0 {
+		ry = 0
+	} else if ry >= height {
+		ry = height - 1
+	}
+	ux := uint16((rx * 65535) / (width - 1))
+	uy := uint16((ry * 65535) / (height - 1))
+	var pkt [5]byte
+	pkt[0] = FrameTypeCursor
+	binary.BigEndian.PutUint16(pkt[1:3], ux)
+	binary.BigEndian.PutUint16(pkt[3:5], uy)
+	return pkt[:]
 }

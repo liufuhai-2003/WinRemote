@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Handler
@@ -20,9 +21,10 @@ import kotlin.math.roundToInt
 
 /**
  * Hardware-accelerated Remote Desktop View supporting:
- * - Dirty-tile delta JPEG decoding (FrameType 0x01 full, 0x02 dirty tiles)
- * - 1:1 external mouse & stylus tracking with hidden Android local cursor
- * - Finger touch (Trackpad mode + Direct Touch mode)
+ * - Dirty-tile delta JPEG decoding (0x01 full, 0x02 dirty tiles)
+ * - Ultra-low-latency 5-byte cursor position stream (0x03) drawn at 60 FPS
+ * - Toggleable local Android cursor (single vs dual cursor mode)
+ * - 1:1 external mouse & stylus tracking + finger touch (Trackpad / Direct Touch)
  */
 class DesktopView(context: Context) : View(context) {
 
@@ -32,11 +34,12 @@ class DesktopView(context: Context) : View(context) {
         fun onMouseBtn(button: String, action: String, nx: Float? = null, ny: Float? = null)
         fun onWheel(dy: Int, dx: Int = 0)
         fun onFrameRendered()
+        fun onCanvasInteracted()
     }
 
     var inputListener: InputListener? = null
     var trackpadMode: Boolean = true
-    var hideLocalCursor: Boolean = true
+    var hideLocalCursor: Boolean = false // Default false (dual cursor visible) per user preference; 1-tap toggleable!
         set(value) {
             field = value
             updatePointerIcon()
@@ -48,6 +51,23 @@ class DesktopView(context: Context) : View(context) {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val dstRect = RectF()
     private val srcRect = Rect()
+
+    // Remote cursor state (normalized 0..1)
+    @Volatile
+    private var remoteCursorX = -1f
+    @Volatile
+    private var remoteCursorY = -1f
+
+    private val cursorFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val cursorStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.STROKE
+        strokeWidth = 2.2f
+    }
+    private val cursorPath = Path()
 
     private val uiHandler = Handler(Looper.getMainLooper())
 
@@ -73,8 +93,6 @@ class DesktopView(context: Context) : View(context) {
     private var activeMouseButton: String? = null
 
     init {
-        isFocusable = true
-        isFocusableInTouchMode = true
         setBackgroundColor(Color.parseColor("#020617"))
         updatePointerIcon()
     }
@@ -87,11 +105,23 @@ class DesktopView(context: Context) : View(context) {
         }
     }
 
-    /** Decode a binary frame packet from WinRemote v2 Go host (called on OkHttp background thread). */
+    /** Decode a binary packet from WinRemote v2.1 Go host (0x01 Full, 0x02 Tiles, 0x03 Cursor). */
     fun applyBinaryPacket(bytes: ByteArray) {
         if (bytes.size < 5) return
+        val frameType = bytes[0].toInt() and 0xFF
+
+        // Fast 5-byte cursor position packet [0x03][ux:u16][uy:u16]
+        if (frameType == 0x03) {
+            val ux = ((bytes[1].toInt() and 0xFF) shl 8) or (bytes[2].toInt() and 0xFF)
+            val uy = ((bytes[3].toInt() and 0xFF) shl 8) or (bytes[4].toInt() and 0xFF)
+            remoteCursorX = ux / 65535f
+            remoteCursorY = uy / 65535f
+            postInvalidateOnAnimation()
+            return
+        }
+
         val buf = ByteBuffer.wrap(bytes)
-        val frameType = buf.get().toInt() and 0xFF
+        buf.get() // skip type
         val w = buf.short.toInt() and 0xFFFF
         val h = buf.short.toInt() and 0xFFFF
         if (w <= 0 || h <= 0) return
@@ -131,7 +161,7 @@ class DesktopView(context: Context) : View(context) {
             }
         }
 
-        postInvalidate()
+        postInvalidateOnAnimation()
         inputListener?.onFrameRendered()
     }
 
@@ -154,6 +184,25 @@ class DesktopView(context: Context) : View(context) {
             srcRect.set(0, 0, bmp.width, bmp.height)
             canvas.drawBitmap(bmp, srcRect, dstRect, paint)
         }
+
+        val rcx = remoteCursorX
+        val rcy = remoteCursorY
+        if (rcx >= 0f && rcy >= 0f && dstRect.width() > 0f) {
+            val cx = dstRect.left + rcx * dstRect.width()
+            val cy = dstRect.top + rcy * dstRect.height()
+            val s = resources.displayMetrics.density * 0.95f
+            cursorPath.reset()
+            cursorPath.moveTo(cx, cy)
+            cursorPath.lineTo(cx, cy + 18f * s)
+            cursorPath.lineTo(cx + 4.8f * s, cy + 14f * s)
+            cursorPath.lineTo(cx + 8.5f * s, cy + 21f * s)
+            cursorPath.lineTo(cx + 11.2f * s, cy + 19.5f * s)
+            cursorPath.lineTo(cx + 7.5f * s, cy + 12.5f * s)
+            cursorPath.lineTo(cx + 13.5f * s, cy + 12.5f * s)
+            cursorPath.close()
+            canvas.drawPath(cursorPath, cursorFillPaint)
+            canvas.drawPath(cursorPath, cursorStrokePaint)
+        }
     }
 
     private fun toNorm(x: Float, y: Float): Pair<Float, Float>? {
@@ -163,14 +212,13 @@ class DesktopView(context: Context) : View(context) {
         return Pair(nx, ny)
     }
 
-    // External mouse hover & scroll wheel
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         val tool = event.getToolType(0)
         if (tool == MotionEvent.TOOL_TYPE_MOUSE || tool == MotionEvent.TOOL_TYPE_STYLUS) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_HOVER_MOVE -> {
                     val now = System.currentTimeMillis()
-                    if (now - lastHoverSent >= 14) {
+                    if (now - lastHoverSent >= 12) {
                         lastHoverSent = now
                         toNorm(event.x, event.y)?.let { (nx, ny) ->
                             inputListener?.onMoveAbs(nx, ny)
@@ -193,9 +241,10 @@ class DesktopView(context: Context) : View(context) {
         return super.onGenericMotionEvent(event)
     }
 
-    // External mouse clicks/drag + finger touch (Trackpad / Direct Touch)
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        requestFocus()
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            inputListener?.onCanvasInteracted()
+        }
         val tool = event.getToolType(0)
         if (tool == MotionEvent.TOOL_TYPE_MOUSE || tool == MotionEvent.TOOL_TYPE_STYLUS) {
             return handleExternalMouseTouch(event)
@@ -220,7 +269,7 @@ class DesktopView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_MOVE -> {
                 val now = System.currentTimeMillis()
-                if (now - lastHoverSent >= 14 && norm != null) {
+                if (now - lastHoverSent >= 12 && norm != null) {
                     lastHoverSent = now
                     inputListener?.onMoveAbs(norm.first, norm.second)
                 }
