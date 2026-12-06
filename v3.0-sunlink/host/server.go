@@ -493,6 +493,8 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		}()
 		lastPing := time.Now()
 		h264Failed := false
+		var lastH264Hash uint32
+		hasLastH264 := false
 
 		for {
 			select {
@@ -520,13 +522,40 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			t0 := time.Now()
 			var pkt []byte
 			var err error
+			isH264Path := false
 
 			if cod == "h264" && !h264Failed {
-				bgra, outW, outH, capErr := cap.CaptureScaledBGRA(mID, sc)
+				bgra, srcW, srcH, frameHash, capErr := cap.CaptureRawBGRA(mID)
 				if capErr != nil {
-					time.Sleep(200 * time.Millisecond)
+					time.Sleep(150 * time.Millisecond)
 					continue
 				}
+				// Skip encoding completely when screen pixels are static!
+				if !ff && hasLastH264 && frameHash == lastH264Hash {
+					if time.Since(lastPing) >= 5*time.Second {
+						lastPing = time.Now()
+						if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+							return
+						}
+					}
+					time.Sleep(25 * time.Millisecond)
+					continue
+				}
+
+				if sc < 0.25 {
+					sc = 0.25
+				} else if sc > 1.0 {
+					sc = 1.0
+				}
+				outW := int(float64(srcW)*sc) &^ 1
+				outH := int(float64(srcH)*sc) &^ 1
+				if outW < 64 {
+					outW = 64
+				}
+				if outH < 64 {
+					outH = 64
+				}
+
 				if h264Enc == nil || h264Enc.width != outW || h264Enc.height != outH || h264Enc.fps != f || h264Enc.kbps != br {
 					if h264Enc != nil {
 						h264Enc.Close()
@@ -541,11 +570,16 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if h264Enc != nil {
-					pkt, err = h264Enc.EncodeBGRA(bgra, ff)
+					isH264Path = true
+					pkt, err = h264Enc.EncodeBGRAScaled(bgra, srcW, srcH, ff)
 					if err != nil {
 						h264Enc.Close()
 						h264Enc = nil
 						h264Failed = true
+						isH264Path = false
+					} else if pkt != nil {
+						lastH264Hash = frameHash
+						hasLastH264 = true
 					}
 				}
 			} else {
@@ -553,9 +587,10 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 					h264Enc.Close()
 					h264Enc = nil
 				}
+				hasLastH264 = false
 				pkt, err = cap.CaptureDelta(mID, sc, q, ff)
 				if err != nil {
-					time.Sleep(250 * time.Millisecond)
+					time.Sleep(200 * time.Millisecond)
 					continue
 				}
 			}
@@ -568,11 +603,14 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			} else {
-				select {
-				case <-ackCh:
-				case <-time.After(350 * time.Millisecond):
-				case <-stopCh:
-					return
+				// H.264 streams continuously without 350ms ackCh stalls!
+				if !isH264Path {
+					select {
+					case <-ackCh:
+					case <-time.After(350 * time.Millisecond):
+					case <-stopCh:
+						return
+					}
 				}
 				if err := safeWriteBin(pkt); err != nil {
 					return

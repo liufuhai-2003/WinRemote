@@ -104,32 +104,30 @@ struct H264EncoderCtx {
     size_t outCap = 0;
 };
 
-static void bgra_to_nv12(const uint8_t* bgra, uint8_t* nv12, int w, int h) {
+// Single-pass fused scale + BGRA -> NV12 conversion (eliminates intermediate scaled BGRA copy!)
+static void bgra_to_nv12_scaled(const uint8_t* bgra, int sw, int sh, uint8_t* nv12, int dw, int dh) {
     uint8_t* yPlane = nv12;
-    uint8_t* uvPlane = nv12 + w * h;
+    uint8_t* uvPlane = nv12 + dw * dh;
+    const int srcStride = sw * 4;
 
-    for (int y = 0; y < h; y++) {
-        const uint8_t* row = bgra + y * w * 4;
-        uint8_t* yRow = yPlane + y * w;
-        for (int x = 0; x < w; x++) {
-            int b = row[x * 4 + 0];
-            int g = row[x * 4 + 1];
-            int r = row[x * 4 + 2];
-            int yVal = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+    for (int y = 0; y < dh; y++) {
+        int sy = (y * sh) / dh;
+        const uint8_t* row = bgra + sy * srcStride;
+        uint8_t* yRow = yPlane + y * dw;
+        for (int x = 0; x < dw; x++) {
+            int sx = (x * sw) / dw;
+            const uint8_t* p = row + sx * 4;
+            int yVal = ((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16;
             yRow[x] = clamp_u8(yVal);
         }
         if ((y & 1) == 0) {
-            const uint8_t* row2 = (y + 1 < h) ? (bgra + (y + 1) * w * 4) : row;
-            uint8_t* uvRow = uvPlane + (y / 2) * w;
-            for (int x = 0; x < w; x += 2) {
-                int x1 = (x + 1 < w) ? (x + 1) : x;
-                int b = (row[x * 4 + 0] + row[x1 * 4 + 0] + row2[x * 4 + 0] + row2[x1 * 4 + 0]) >> 2;
-                int g = (row[x * 4 + 1] + row[x1 * 4 + 1] + row2[x * 4 + 1] + row2[x1 * 4 + 1]) >> 2;
-                int r = (row[x * 4 + 2] + row[x1 * 4 + 2] + row2[x * 4 + 2] + row2[x1 * 4 + 2]) >> 2;
-                int uVal = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                int vVal = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                uvRow[x] = clamp_u8(uVal);
-                uvRow[x + 1] = clamp_u8(vVal);
+            uint8_t* uvRow = uvPlane + (y >> 1) * dw;
+            for (int x = 0; x < dw; x += 2) {
+                int sx = (x * sw) / dw;
+                const uint8_t* p = row + sx * 4;
+                int b = p[0], g = p[1], r = p[2];
+                uvRow[x]     = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                uvRow[x + 1] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
             }
         }
     }
@@ -281,14 +279,16 @@ void h264_destroy(H264EncoderCtx* ctx) {
     free(ctx);
 }
 
-int h264_encode_bgra(
+int h264_encode_bgra_scaled(
     H264EncoderCtx* ctx,
     const uint8_t* bgra,
+    int src_w,
+    int src_h,
     int force_keyframe,
     uint8_t** out_buf,
     int* out_is_keyframe
 ) {
-    if (!ctx || !ctx->mft || !bgra || !out_buf || !out_is_keyframe) return -1;
+    if (!ctx || !ctx->mft || !bgra || src_w <= 0 || src_h <= 0 || !out_buf || !out_is_keyframe) return -1;
 
     if (force_keyframe && ctx->codecApi) {
         VARIANT vKey;
@@ -303,7 +303,7 @@ int h264_encode_bgra(
     HRESULT hr = ctx->inBuffer->Lock(&dst, &maxLen, nullptr);
     if (FAILED(hr) || !dst) return -2;
 
-    bgra_to_nv12(bgra, dst, ctx->width, ctx->height);
+    bgra_to_nv12_scaled(bgra, src_w, src_h, dst, ctx->width, ctx->height);
     ctx->inBuffer->Unlock();
     ctx->inBuffer->SetCurrentLength(static_cast<DWORD>(ctx->width * ctx->height * 3 / 2));
 

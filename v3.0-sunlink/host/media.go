@@ -42,9 +42,9 @@ func (e *H264Encoder) Close() {
 	}
 }
 
-// EncodeBGRA encodes top-down BGRA into a binary packet: [0x04][isKey:u8][w:u16][h:u16][annex_b...]
-func (e *H264Encoder) EncodeBGRA(bgra []byte, forceKey bool) ([]byte, error) {
-	if e == nil || e.ctx == nil || len(bgra) < e.width*e.height*4 {
+// EncodeBGRAScaled scales and encodes top-down BGRA directly in C++ into [0x04][isKey:u8][w:u16][h:u16][annex_b...]
+func (e *H264Encoder) EncodeBGRAScaled(bgra []byte, srcW, srcH int, forceKey bool) ([]byte, error) {
+	if e == nil || e.ctx == nil || len(bgra) < srcW*srcH*4 {
 		return nil, fmt.Errorf("invalid h264 encoder state")
 	}
 	var outPtr *C.uint8_t
@@ -53,9 +53,11 @@ func (e *H264Encoder) EncodeBGRA(bgra []byte, forceKey bool) ([]byte, error) {
 	if forceKey {
 		fk = 1
 	}
-	n := C.h264_encode_bgra(
+	n := C.h264_encode_bgra_scaled(
 		e.ctx,
 		(*C.uint8_t)(unsafe.Pointer(&bgra[0])),
+		C.int(srcW),
+		C.int(srcH),
 		fk,
 		&outPtr,
 		&isKey,

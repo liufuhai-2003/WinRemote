@@ -13,11 +13,14 @@ typedef struct AudioCaptureCtx AudioCaptureCtx;
 // H.264 Media Foundation low-latency encoder
 H264EncoderCtx* h264_create(int width, int height, int fps, int bitrate_bps);
 void h264_destroy(H264EncoderCtx* ctx);
-// Input: top-down BGRA (width*height*4). Output: Annex-B H.264 bytes written into *out_buf.
+// Input: top-down BGRA (src_w*src_h*4). Scales & converts to NV12 in a single C++ pass.
+// Output: Annex-B H.264 bytes written into *out_buf.
 // Returns output byte length (>0), 0 if buffered, or <0 on error.
-int h264_encode_bgra(
+int h264_encode_bgra_scaled(
     H264EncoderCtx* ctx,
     const uint8_t* bgra,
+    int src_w,
+    int src_h,
     int force_keyframe,
     uint8_t** out_buf,
     int* out_is_keyframe
