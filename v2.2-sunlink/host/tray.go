@@ -1,12 +1,16 @@
 package main
 
 import (
+	_ "embed"
 	"fmt"
 	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
 )
+
+//go:embed tray32.dib
+var embeddedTrayDIB []byte
 
 const (
 	WM_DESTROY     = 0x0002
@@ -43,6 +47,7 @@ var (
 	procDispatchMessageW = modUser32.NewProc("DispatchMessageW")
 	procPostQuitMessage  = modUser32.NewProc("PostQuitMessage")
 	procLoadIconW        = modUser32.NewProc("LoadIconW")
+	procCreateIconResEx  = modUser32.NewProc("CreateIconFromResourceEx")
 	procCreatePopupMenu  = modUser32.NewProc("CreatePopupMenu")
 	procAppendMenuW      = modUser32.NewProc("AppendMenuW")
 	procTrackPopupMenu   = modUser32.NewProc("TrackPopupMenu")
@@ -101,8 +106,22 @@ func RunTray(port int, auth *AuthManager, onExit func()) {
 	t := &TrayApp{port: port, auth: auth, onExit: onExit}
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	clsName, _ := syscall.UTF16PtrFromString("FullsunSunLinkTrayClass")
-	// Load embedded app icon (resource ID 1 from rsrc.syso), fallback to default IDI_APP
-	icon, _, _ := procLoadIconW.Call(hInst, 1)
+
+	var icon uintptr
+	if len(embeddedTrayDIB) > 0 {
+		icon, _, _ = procCreateIconResEx.Call(
+			uintptr(unsafe.Pointer(&embeddedTrayDIB[0])),
+			uintptr(len(embeddedTrayDIB)),
+			1,
+			0x00030000,
+			32,
+			32,
+			0,
+		)
+	}
+	if icon == 0 {
+		icon, _, _ = procLoadIconW.Call(hInst, 1)
+	}
 	if icon == 0 {
 		icon, _, _ = procLoadIconW.Call(0, uintptr(IDI_APP))
 	}
