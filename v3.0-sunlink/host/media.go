@@ -1,7 +1,8 @@
 package main
 
 /*
-#cgo LDFLAGS: -lole32 -loleaut32 -lmfplat -lmfuuid -lpropsys -lstdc++
+#cgo CXXFLAGS: -fno-exceptions -fno-rtti
+#cgo LDFLAGS: -lole32 -loleaut32 -lmfplat -lmfuuid -lpropsys
 #include "media_win.h"
 */
 import "C"

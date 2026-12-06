@@ -8,9 +8,8 @@
 #include <mferror.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
-#include <vector>
-#include <cstring>
-#include <cmath>
+#include <stdlib.h>
+#include <string.h>
 
 #include "media_win.h"
 
@@ -94,7 +93,9 @@ struct H264EncoderCtx {
     IMFSample* outSample = nullptr;
     IMFMediaBuffer* outBuffer = nullptr;
     bool mftProvidesSamples = false;
-    std::vector<uint8_t> outBytes;
+    uint8_t* outBytes = nullptr;
+    size_t outLen = 0;
+    size_t outCap = 0;
 };
 
 static void bgra_to_nv12(const uint8_t* bgra, uint8_t* nv12, int w, int h) {
@@ -138,7 +139,8 @@ H264EncoderCtx* h264_create(int width, int height, int fps, int bitrate_bps) {
     if (fps > 60) fps = 60;
     if (bitrate_bps < 300000) bitrate_bps = 1500000;
 
-    auto* ctx = new H264EncoderCtx();
+    auto* ctx = static_cast<H264EncoderCtx*>(calloc(1, sizeof(H264EncoderCtx)));
+    if (!ctx) return nullptr;
     ctx->width = width;
     ctx->height = height;
     ctx->fps = fps;
@@ -249,9 +251,10 @@ void h264_destroy(H264EncoderCtx* ctx) {
     if (ctx->inSample) { ctx->inSample->Release(); ctx->inSample = nullptr; }
     if (ctx->outBuffer) { ctx->outBuffer->Release(); ctx->outBuffer = nullptr; }
     if (ctx->outSample) { ctx->outSample->Release(); ctx->outSample = nullptr; }
+    if (ctx->outBytes) { free(ctx->outBytes); ctx->outBytes = nullptr; }
     if (ctx->mfStarted) MFShutdown();
     if (ctx->comInited) CoUninitialize();
-    delete ctx;
+    free(ctx);
 }
 
 int h264_encode_bgra(
@@ -289,7 +292,7 @@ int h264_encode_bgra(
     hr = ctx->mft->ProcessInput(0, ctx->inSample, 0);
     if (FAILED(hr) && hr != MF_E_NOTACCEPTING) return -3;
 
-    ctx->outBytes.clear();
+    ctx->outLen = 0;
     *out_is_keyframe = 0;
 
     for (;;) {
@@ -329,9 +332,19 @@ int h264_encode_bgra(
                 BYTE* pData = nullptr;
                 DWORD curLen = 0;
                 if (SUCCEEDED(mb->Lock(&pData, nullptr, &curLen)) && pData && curLen > 0) {
-                    size_t oldSz = ctx->outBytes.size();
-                    ctx->outBytes.resize(oldSz + curLen);
-                    std::memcpy(ctx->outBytes.data() + oldSz, pData, curLen);
+                    size_t needed = ctx->outLen + curLen;
+                    if (needed > ctx->outCap) {
+                        size_t newCap = needed < 262144 ? 262144 : needed * 2;
+                        uint8_t* nb = static_cast<uint8_t*>(realloc(ctx->outBytes, newCap));
+                        if (nb) {
+                            ctx->outBytes = nb;
+                            ctx->outCap = newCap;
+                        }
+                    }
+                    if (ctx->outBytes && ctx->outLen + curLen <= ctx->outCap) {
+                        memcpy(ctx->outBytes + ctx->outLen, pData, curLen);
+                        ctx->outLen += curLen;
+                    }
                     mb->Unlock();
                 }
                 mb->Release();
@@ -340,12 +353,12 @@ int h264_encode_bgra(
         }
     }
 
-    if (ctx->outBytes.empty()) {
+    if (ctx->outLen == 0 || !ctx->outBytes) {
         *out_buf = nullptr;
         return 0;
     }
-    *out_buf = ctx->outBytes.data();
-    return static_cast<int>(ctx->outBytes.size());
+    *out_buf = ctx->outBytes;
+    return static_cast<int>(ctx->outLen);
 }
 
 // --- WASAPI System Audio Loopback Capture (downsampled to 24kHz mono PCM16) ---
@@ -364,7 +377,10 @@ struct AudioCaptureCtx {
 };
 
 AudioCaptureCtx* audio_create(void) {
-    auto* ctx = new AudioCaptureCtx();
+    auto* ctx = static_cast<AudioCaptureCtx*>(calloc(1, sizeof(AudioCaptureCtx)));
+    if (!ctx) return nullptr;
+    ctx->srcRate = 48000;
+    ctx->srcChannels = 2;
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (SUCCEEDED(hr)) ctx->comInited = true;
 
@@ -391,7 +407,7 @@ AudioCaptureCtx* audio_create(void) {
         auto* ext = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(ctx->mixFmt);
         static const GUID KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_SL =
             {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
-        ctx->isFloat = (std::memcmp(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_SL, sizeof(GUID)) == 0);
+        ctx->isFloat = (memcmp(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_SL, sizeof(GUID)) == 0);
     }
 
     REFERENCE_TIME hnsDur = 1000000; // 100ms buffer
@@ -418,7 +434,7 @@ void audio_destroy(AudioCaptureCtx* ctx) {
     if (ctx->enumerator) ctx->enumerator->Release();
     if (ctx->mixFmt) CoTaskMemFree(ctx->mixFmt);
     if (ctx->comInited) CoUninitialize();
-    delete ctx;
+    free(ctx);
 }
 
 int audio_read_pcm(AudioCaptureCtx* ctx, uint8_t* dst_pcm, int max_bytes) {
