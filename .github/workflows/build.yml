@@ -1,0 +1,121 @@
+name: Build WinRemote v2.0
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  organize-repo:
+    name: Organize v1 and v2 Folders
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Unpack repo-tree.zip if present
+        run: |
+          if [ -f repo-tree.zip ]; then
+            unzip -o repo-tree.zip
+            rm -f repo-tree.zip WinRemote-v1.1.zip
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Organize repository into parallel v1/ and v2/ folders" || true
+            git push origin main
+          fi
+
+  build-windows-host:
+    name: Build Windows Host (.exe)
+    needs: [organize-repo]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout latest main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Build single-file WinRemote-Host.exe
+        working-directory: v2/host
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          go mod tidy
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o WinRemote-Host.exe .
+
+      - name: Upload WinRemote-Host.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinRemote-Host-Windows
+          path: v2/host/WinRemote-Host.exe
+
+  build-android-app:
+    name: Build Android & Tablet App (.apk)
+    needs: [organize-repo]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout latest main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build WinRemote.apk
+        working-directory: v2/android
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/*.apk WinRemote.apk
+
+      - name: Upload WinRemote.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinRemote-Android-APK
+          path: v2/android/WinRemote.apk
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows-host, build-android-app]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows Host
+        uses: actions/download-artifact@v4
+        with:
+          name: WinRemote-Host-Windows
+
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: WinRemote-Android-APK
+
+      - name: Create or Update v2.0.0 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.0
+          name: WinRemote v2.0 (极简托盘 .exe + 原生安卓/平板 .apk)
+          body: |
+            ## WinRemote v2.0 安装包下载
+            - **Windows 电脑被控端**：下载 `WinRemote-Host.exe` 双击运行（单文件免安装，右下角系统托盘常驻，空闲内存约 8~15 MB）。
+            - **安卓手机 / 平板主控端**：下载 `WinRemote.apk` 安装即可（支持多电脑/多线路列表、原生接管实体 Esc 键与外接鼠标）。
+          files: |
+            WinRemote-Host.exe
+            WinRemote.apk
