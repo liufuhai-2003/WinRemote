@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -77,7 +79,8 @@ func (s *Server) Shutdown() {
 	s.termMu.Unlock()
 
 	s.auth.CloseAll()
-	SetPrivacyScreen(false)
+	ClearSessionPowerState()
+	ReleaseVideoCodecs()
 	ReleaseAllInputs()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -369,10 +372,14 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	if tc, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
 	s.auth.RegisterConn(sess.SessionToken, conn)
 	defer func() {
 		s.auth.UnregisterConn(sess.SessionToken, conn)
-		SetPrivacyScreen(false)
+		ClearSessionPowerState()
+		ReleaseVideoCodecs()
 		ReleaseAllInputs()
 		_ = conn.Close()
 		debug.FreeOSMemory()
@@ -399,25 +406,26 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 
 	var cfgMu sync.Mutex
 	monitorID := 0
-	scale := 0.80
-	quality := 65
-	fps := 28
-	bitrateKbps := 1800
+	scale := 0.85
+	quality := 68
+	fps := 45
+	bitrateKbps := 2800
 	codec := "h264"
 	paused := false
 	forceFull := true
 	audioEnabled := false
 
-	// 2-frame sliding window pipeline: cuts RTT stall latency in half without bufferbloat
-	ackCh := make(chan struct{}, 2)
-	ackCh <- struct{}{}
-	ackCh <- struct{}{}
+	// Smart 3-frame in-flight window: 0 stall on LAN (60 FPS), 0 TCP bufferbloat on SakuraFrp!
+	var sentSeq uint32
+	var ackedSeq uint32
+	var hasClientAck uint32
+	ackSignal := make(chan struct{}, 1)
 	stopCh := make(chan struct{})
 
-	// Fast 40Hz cursor stream goroutine (5-byte packets, zero video overhead!)
+	// Fast 60Hz cursor stream goroutine (5-byte packets, zero video overhead!)
 	go func() {
 		var lastCX, lastCY int32 = -99999, -99999
-		ticker := time.NewTicker(25 * time.Millisecond)
+		ticker := time.NewTicker(16 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -481,20 +489,16 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Streaming goroutine (Media Foundation H.264 with seamless dirty-tile JPEG fallback)
+	// Zero-latency streaming goroutine (static libx264 zerolatency + SIMD libturbojpeg tiles)
 	go func() {
 		cap := NewScreenCapturer()
 		defer cap.Release()
-		var h264Enc *H264Encoder
-		defer func() {
-			if h264Enc != nil {
-				h264Enc.Close()
-			}
-		}()
+		defer ReleaseVideoCodecs()
+
 		lastPing := time.Now()
-		h264Failed := false
-		var lastH264Hash uint32
-		hasLastH264 := false
+		var lastFrameHash uint32
+		hasLastFrame := false
+		lastCodec := ""
 
 		for {
 			select {
@@ -508,6 +512,12 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			forceFull = false
 			cfgMu.Unlock()
 
+			if cod != lastCodec {
+				ff = true
+				hasLastFrame = false
+				lastCodec = cod
+			}
+
 			if p {
 				if time.Since(lastPing) >= 5*time.Second {
 					lastPing = time.Now()
@@ -515,87 +525,75 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				}
-				time.Sleep(200 * time.Millisecond)
+				time.Sleep(150 * time.Millisecond)
 				continue
 			}
 
-			t0 := time.Now()
-			var pkt []byte
-			var err error
-			isH264Path := false
-
-			if cod == "h264" && !h264Failed {
-				bgra, srcW, srcH, frameHash, capErr := cap.CaptureRawBGRA(mID)
-				if capErr != nil {
-					time.Sleep(150 * time.Millisecond)
-					continue
-				}
-				// Skip encoding completely when screen pixels are static!
-				if !ff && hasLastH264 && frameHash == lastH264Hash {
-					if time.Since(lastPing) >= 5*time.Second {
-						lastPing = time.Now()
-						if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
-							return
-						}
+			// Wait BEFORE capture if >=3 frames are already in flight on TCP so we always capture the freshest screen!
+			if atomic.LoadUint32(&hasClientAck) != 0 {
+				curSent := uint16(atomic.LoadUint32(&sentSeq))
+				curAck := uint16(atomic.LoadUint32(&ackedSeq))
+				if uint16(curSent-curAck) >= 3 {
+					select {
+					case <-ackSignal:
+					case <-time.After(90 * time.Millisecond):
+						atomic.StoreUint32(&ackedSeq, uint32(curSent))
+					case <-stopCh:
+						return
 					}
-					time.Sleep(25 * time.Millisecond)
-					continue
-				}
-
-				if sc < 0.25 {
-					sc = 0.25
-				} else if sc > 1.0 {
-					sc = 1.0
-				}
-				outW := int(float64(srcW)*sc) &^ 1
-				outH := int(float64(srcH)*sc) &^ 1
-				if outW < 64 {
-					outW = 64
-				}
-				if outH < 64 {
-					outH = 64
-				}
-
-				if h264Enc == nil || h264Enc.width != outW || h264Enc.height != outH || h264Enc.fps != f || h264Enc.kbps != br {
-					if h264Enc != nil {
-						h264Enc.Close()
-						h264Enc = nil
-					}
-					enc, encErr := NewH264Encoder(outW, outH, f, br)
-					if encErr != nil {
-						h264Failed = true
-					} else {
-						h264Enc = enc
-						ff = true
-					}
-				}
-				if h264Enc != nil {
-					isH264Path = true
-					pkt, err = h264Enc.EncodeBGRAScaled(bgra, srcW, srcH, ff)
-					if err != nil {
-						h264Enc.Close()
-						h264Enc = nil
-						h264Failed = true
-						isH264Path = false
-					} else if pkt != nil {
-						lastH264Hash = frameHash
-						hasLastH264 = true
-					}
-				}
-			} else {
-				if h264Enc != nil {
-					h264Enc.Close()
-					h264Enc = nil
-				}
-				hasLastH264 = false
-				pkt, err = cap.CaptureDelta(mID, sc, q, ff)
-				if err != nil {
-					time.Sleep(200 * time.Millisecond)
-					continue
 				}
 			}
 
-			if pkt == nil {
+			t0 := time.Now()
+			tCap := nowMicros()
+			bgra, srcW, srcH, frameHash, capErr := cap.CaptureRawBGRA(mID)
+			capTenths := clampTenthsMs(nowMicros() - tCap)
+			if capErr != nil {
+				time.Sleep(80 * time.Millisecond)
+				continue
+			}
+
+			if !ff && hasLastFrame && frameHash == lastFrameHash {
+				if time.Since(lastPing) >= 5*time.Second {
+					lastPing = time.Now()
+					if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+						return
+					}
+				}
+				time.Sleep(12 * time.Millisecond)
+				continue
+			}
+
+			if sc < 0.25 {
+				sc = 0.25
+			} else if sc > 1.0 {
+				sc = 1.0
+			}
+			outW := int(float64(srcW)*sc) &^ 1
+			outH := int(float64(srcH)*sc) &^ 1
+			if outW < 64 {
+				outW = 64
+			}
+			if outH < 64 {
+				outH = 64
+			}
+
+			nextSeq := uint16(atomic.AddUint32(&sentSeq, 1))
+			var pkt []byte
+			var err error
+
+			if cod == "h264" {
+				pkt, _, err = EncodeH264V2(bgra, srcW, srcH, outW, outH, f, br, ff, nextSeq, capTenths)
+				if err != nil {
+					// Seamless fallback to SIMD TurboJPEG tiles
+					pkt, _, err = EncodeTilesV2(bgra, srcW, srcH, outW, outH, q, true, nextSeq, capTenths)
+				}
+			} else {
+				pkt, _, err = EncodeTilesV2(bgra, srcW, srcH, outW, outH, q, ff, nextSeq, capTenths)
+			}
+
+			if err != nil || pkt == nil {
+				atomic.AddUint32(&sentSeq, ^uint32(0)) // roll back unused seq
 				if time.Since(lastPing) >= 5*time.Second {
 					lastPing = time.Now()
 					if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
@@ -603,15 +601,8 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			} else {
-				// H.264 streams continuously without 350ms ackCh stalls!
-				if !isH264Path {
-					select {
-					case <-ackCh:
-					case <-time.After(350 * time.Millisecond):
-					case <-stopCh:
-						return
-					}
-				}
+				lastFrameHash = frameHash
+				hasLastFrame = true
 				if err := safeWriteBin(pkt); err != nil {
 					return
 				}
@@ -620,8 +611,8 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 
 			if f < 1 {
 				f = 1
-			} else if f > 30 {
-				f = 30
+			} else if f > 60 {
+				f = 60
 			}
 			interval := time.Second / time.Duration(f)
 			if elapsed := time.Since(t0); elapsed < interval {
@@ -647,9 +638,19 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		mtype, _ := msg["type"].(string)
 		switch mtype {
 		case "ack":
+			if seqVal, ok := msg["seq"].(float64); ok {
+				atomic.StoreUint32(&hasClientAck, 1)
+				atomic.StoreUint32(&ackedSeq, uint32(uint16(seqVal)))
+			} else {
+				atomic.StoreUint32(&ackedSeq, atomic.LoadUint32(&sentSeq))
+			}
 			select {
-			case ackCh <- struct{}{}:
+			case ackSignal <- struct{}{}:
 			default:
+			}
+		case "ping_rtt":
+			if ts, ok := msg["t"].(float64); ok {
+				_ = safeWriteJSON(map[string]any{"type": "pong_rtt", "t": ts})
 			}
 		case "pong":
 		case "config":
@@ -677,8 +678,9 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			}
 			forceFull = true
 			cfgMu.Unlock()
+			atomic.StoreUint32(&ackedSeq, atomic.LoadUint32(&sentSeq))
 			select {
-			case ackCh <- struct{}{}:
+			case ackSignal <- struct{}{}:
 			default:
 			}
 		case "audio":
@@ -689,13 +691,14 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			}
 		case "privacy":
 			if en, ok := msg["enabled"].(bool); ok {
-				SetPrivacyScreen(en)
+				SetUserPrivacyScreen(en)
 			}
 		case "power":
 			if act, ok := msg["action"].(string); ok {
 				ExecutePowerAction(act)
 			}
 		case "move_abs":
+			NotifyRemoteInput()
 			x, _ := msg["x"].(float64)
 			y, _ := msg["y"].(float64)
 			cfgMu.Lock()
@@ -703,10 +706,12 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			cfgMu.Unlock()
 			MoveMouseAbs(x, y, mID)
 		case "move_rel":
+			NotifyRemoteInput()
 			dx, _ := msg["dx"].(float64)
 			dy, _ := msg["dy"].(float64)
 			MoveMouseRel(int(dx), int(dy))
 		case "mouse_btn":
+			NotifyRemoteInput()
 			if x, okX := msg["x"].(float64); okX {
 				if y, okY := msg["y"].(float64); okY {
 					cfgMu.Lock()
@@ -719,14 +724,17 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			act, _ := msg["action"].(string)
 			MouseButton(btn, act)
 		case "wheel":
+			NotifyRemoteInput()
 			dy, _ := msg["dy"].(float64)
 			dx, _ := msg["dx"].(float64)
 			MouseWheel(int(dy), int(dx))
 		case "key":
+			NotifyRemoteInput()
 			k, _ := msg["key"].(string)
 			act, _ := msg["action"].(string)
 			SendKey(k, act)
 		case "hotkey":
+			NotifyRemoteInput()
 			if arr, ok := msg["keys"].([]any); ok {
 				keys := make([]string, 0, len(arr))
 				for _, item := range arr {
@@ -737,9 +745,11 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 				SendHotkey(keys)
 			}
 		case "text":
+			NotifyRemoteInput()
 			txt, _ := msg["text"].(string)
 			SendUnicodeText(txt)
 		case "release_all":
+			NotifyRemoteInput()
 			ReleaseAllInputs()
 		}
 	}

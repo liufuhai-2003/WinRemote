@@ -6,14 +6,24 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
+import java.nio.ByteBuffer
 
 /**
- * True zero-latency asynchronous H.264 Annex-B hardware decoder using MediaCodec.Callback.
- * Every decoded frame is rendered to Surface immediately on hardware completion with zero polling stall.
+ * Zero-reorder, zero-latency asynchronous H.264 Annex-B hardware decoder:
+ * - Pre-extracts SPS/PPS into csd-0/csd-1 before configure() so Qualcomm/MTK allocate 0 reorder DPB
+ * - Enables Android 11+ KEY_LOW_LATENCY plus Qualcomm/HyperOS/RTC vendor low-latency registers
+ * - Measures exact per-frame hardware decode latency (ms) and internal codec queue depth
  */
-class H264Decoder(private val onDecoded: () -> Unit) {
+class H264Decoder(
+    private val onDecoded: (seq: Int, decMs: Float, inCodecFrames: Int) -> Unit
+) {
 
-    private data class QueuedFrame(val data: ByteArray, val isKey: Boolean)
+    private data class QueuedFrame(
+        val data: ByteArray,
+        val isKey: Boolean,
+        val seq: Int,
+        val arriveNs: Long
+    )
 
     private val lock = Any()
     private val callbackThread = HandlerThread("SunLinkH264").apply { start() }
@@ -24,7 +34,12 @@ class H264Decoder(private val onDecoded: () -> Unit) {
     private var curWidth = 0
     private var curHeight = 0
     private var waitingForKey = true
-    private var ptsUs = 0L
+
+    private var nextFrameId = 1L
+    private var queuedCount = 0L
+    private var decodedCount = 0L
+    private val slotSeq = IntArray(64)
+    private val slotStartNs = LongArray(64)
 
     private val inputIndices = ArrayDeque<Int>()
     private val pendingFrames = ArrayDeque<QueuedFrame>()
@@ -41,21 +56,28 @@ class H264Decoder(private val onDecoded: () -> Unit) {
     }
 
     fun decodePacket(bytes: ByteArray): Boolean {
-        if (bytes.size <= 6) return false
-        val isKey = bytes[1].toInt() == 1
+        val arriveNs = System.nanoTime()
+        val type = bytes[0].toInt() and 0xFF
+        val hdrLen = if (type == 0x06) 12 else 6
+        if (bytes.size <= hdrLen) return false
+
+        val isKey = (bytes[1].toInt() and 0x01) != 0
         val w = ((bytes[2].toInt() and 0xFF) shl 8) or (bytes[3].toInt() and 0xFF)
         val h = ((bytes[4].toInt() and 0xFF) shl 8) or (bytes[5].toInt() and 0xFF)
+        val seq = if (type == 0x06) {
+            ((bytes[6].toInt() and 0xFF) shl 8) or (bytes[7].toInt() and 0xFF)
+        } else 0
         if (w < 64 || h < 64) return false
 
-        val payload = bytes.copyOfRange(6, bytes.size)
+        val payload = bytes.copyOfRange(hdrLen, bytes.size)
 
         synchronized(lock) {
             val surf = surface ?: return true
             if (!surf.isValid) return true
 
             if (codec == null || curWidth != w || curHeight != h) {
-                if (!isKey) return true // wait for IDR keyframe with SPS/PPS
-                if (!configureCodecLocked(w, h, surf)) return false
+                if (!isKey) return true
+                if (!configureCodecLocked(w, h, surf, payload)) return false
             }
 
             if (waitingForKey) {
@@ -63,19 +85,52 @@ class H264Decoder(private val onDecoded: () -> Unit) {
                 waitingForKey = false
             }
 
-            // Cap pending queue to 2 frames so network bursts NEVER accumulate latency
             if (isKey) {
                 pendingFrames.clear()
             } else if (pendingFrames.size >= 2) {
                 pendingFrames.removeFirst()
             }
-            pendingFrames.addLast(QueuedFrame(payload, isKey))
+            pendingFrames.addLast(QueuedFrame(payload, isKey, seq, arriveNs))
             drainInputsLocked()
             return true
         }
     }
 
-    private fun configureCodecLocked(w: Int, h: Int, surf: Surface): Boolean {
+    private fun extractSpsPps(annexB: ByteArray): Pair<ByteArray?, ByteArray?> {
+        val starts = ArrayList<Int>(8)
+        var i = 0
+        while (i + 3 < annexB.size) {
+            if (annexB[i] == 0.toByte() && annexB[i + 1] == 0.toByte()) {
+                if (annexB[i + 2] == 1.toByte()) {
+                    starts.add(i)
+                    i += 3
+                    continue
+                } else if (i + 4 < annexB.size && annexB[i + 2] == 0.toByte() && annexB[i + 3] == 1.toByte()) {
+                    starts.add(i)
+                    i += 4
+                    continue
+                }
+            }
+            i++
+        }
+        var sps: ByteArray? = null
+        var pps: ByteArray? = null
+        for (idx in starts.indices) {
+            val s = starts[idx]
+            val e = if (idx + 1 < starts.size) starts[idx + 1] else annexB.size
+            val hdrOff = if (s + 2 < e && annexB[s + 2] == 1.toByte()) s + 3 else s + 4
+            if (hdrOff >= e) continue
+            val nalType = annexB[hdrOff].toInt() and 0x1F
+            if (nalType == 7 && sps == null) {
+                sps = annexB.copyOfRange(s, e)
+            } else if (nalType == 8 && pps == null) {
+                pps = annexB.copyOfRange(s, e)
+            }
+        }
+        return Pair(sps, pps)
+    }
+
+    private fun configureCodecLocked(w: Int, h: Int, surf: Surface, keyPayload: ByteArray): Boolean {
         releaseCodecLocked()
         try {
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
@@ -85,6 +140,15 @@ class H264Decoder(private val onDecoded: () -> Unit) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
+            // Qualcomm Snapdragon / Xiaomi HyperOS / C2 hardware zero-reorder hints
+            fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+            fmt.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+            fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
+            fmt.setInteger("vdec-lowlatency", 1)
+
+            val (sps, pps) = extractSpsPps(keyPayload)
+            if (sps != null) fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+            if (pps != null) fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
 
             val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             mc.setCallback(object : MediaCodec.Callback() {
@@ -102,7 +166,24 @@ class H264Decoder(private val onDecoded: () -> Unit) {
                     } catch (_: Exception) {
                         return
                     }
-                    onDecoded()
+                    var seq = 0
+                    var decMs = 0f
+                    var inCodec = 0
+                    val nowNs = System.nanoTime()
+                    synchronized(lock) {
+                        if (codec === c) {
+                            decodedCount++
+                            val fid = info.presentationTimeUs / 16_666L
+                            val slot = (fid and 63L).toInt()
+                            seq = slotSeq[slot]
+                            val startNs = slotStartNs[slot]
+                            if (startNs > 0L) {
+                                decMs = (nowNs - startNs) / 1_000_000f
+                            }
+                            inCodec = (queuedCount - decodedCount).toInt().coerceAtLeast(0)
+                        }
+                    }
+                    onDecoded(seq, decMs, inCodec)
                 }
 
                 override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
@@ -140,9 +221,13 @@ class H264Decoder(private val onDecoded: () -> Unit) {
                 if (buf != null) {
                     buf.clear()
                     buf.put(frame.data)
+                    val fid = nextFrameId++
+                    val slot = (fid and 63L).toInt()
+                    slotSeq[slot] = frame.seq
+                    slotStartNs[slot] = frame.arriveNs
+                    queuedCount++
                     val flags = if (frame.isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    mc.queueInputBuffer(idx, 0, frame.data.size, ptsUs, flags)
-                    ptsUs += 33_333L
+                    mc.queueInputBuffer(idx, 0, frame.data.size, fid * 16_666L, flags)
                 }
             } catch (_: Exception) {
                 releaseCodecLocked()
@@ -155,6 +240,8 @@ class H264Decoder(private val onDecoded: () -> Unit) {
     private fun releaseCodecLocked() {
         inputIndices.clear()
         pendingFrames.clear()
+        queuedCount = 0L
+        decodedCount = 0L
         try {
             codec?.stop()
         } catch (_: Exception) {

@@ -33,7 +33,7 @@ class DesktopView(context: Context) : View(context) {
         fun onMoveRel(dx: Int, dy: Int)
         fun onMouseBtn(button: String, action: String, nx: Float? = null, ny: Float? = null)
         fun onWheel(dy: Int, dx: Int = 0)
-        fun onFrameRendered()
+        fun onFrameRendered(seq: Int, decMs: Float)
         fun onCanvasInteracted()
     }
 
@@ -113,7 +113,7 @@ class DesktopView(context: Context) : View(context) {
         }
     }
 
-    /** Decode a binary packet from WinRemote v2.1 Go host (0x01 Full, 0x02 Tiles, 0x03 Cursor). */
+    /** Decode a binary packet (0x01/0x07 Full JPEG, 0x02/0x08 Dirty Tiles JPEG, 0x03 Cursor). */
     fun applyBinaryPacket(bytes: ByteArray) {
         if (bytes.size < 5) return
         val frameType = bytes[0].toInt() and 0xFF
@@ -128,10 +128,28 @@ class DesktopView(context: Context) : View(context) {
             return
         }
 
-        val buf = ByteBuffer.wrap(bytes)
-        buf.get() // skip type
-        val w = buf.short.toInt() and 0xFFFF
-        val h = buf.short.toInt() and 0xFFFF
+        val t0 = System.nanoTime()
+        val isV2 = frameType == 0x07 || frameType == 0x08
+        val minHdr = if (isV2) 12 else 5
+        if (bytes.size <= minHdr) return
+
+        val w: Int
+        val h: Int
+        val seq: Int
+        var payloadOff: Int
+        if (isV2) {
+            w = ((bytes[2].toInt() and 0xFF) shl 8) or (bytes[3].toInt() and 0xFF)
+            h = ((bytes[4].toInt() and 0xFF) shl 8) or (bytes[5].toInt() and 0xFF)
+            seq = ((bytes[6].toInt() and 0xFF) shl 8) or (bytes[7].toInt() and 0xFF)
+            payloadOff = 12
+        } else {
+            val buf = ByteBuffer.wrap(bytes)
+            buf.get()
+            w = buf.short.toInt() and 0xFFFF
+            h = buf.short.toInt() and 0xFFFF
+            seq = 0
+            payloadOff = 5
+        }
         if (w <= 0 || h <= 0) return
 
         synchronized(bitmapLock) {
@@ -141,14 +159,14 @@ class DesktopView(context: Context) : View(context) {
                 frameCanvas = Canvas(frameBitmap!!)
             }
 
-            if (frameType == 0x01) {
-                val bmp = BitmapFactory.decodeByteArray(bytes, 5, bytes.size - 5) ?: return
+            if (frameType == 0x01 || frameType == 0x07) {
+                val bmp = BitmapFactory.decodeByteArray(bytes, payloadOff, bytes.size - payloadOff) ?: return
                 frameCanvas?.drawBitmap(bmp, 0f, 0f, null)
                 bmp.recycle()
-            } else if (frameType == 0x02) {
-                if (bytes.size < 7) return
-                val count = buf.short.toInt() and 0xFFFF
-                var pos = 7
+            } else if (frameType == 0x02 || frameType == 0x08) {
+                if (bytes.size < payloadOff + 2) return
+                val count = ((bytes[payloadOff].toInt() and 0xFF) shl 8) or (bytes[payloadOff + 1].toInt() and 0xFF)
+                var pos = payloadOff + 2
                 for (i in 0 until count) {
                     if (pos + 12 > bytes.size) break
                     val tx = ((bytes[pos].toInt() and 0xFF) shl 8) or (bytes[pos + 1].toInt() and 0xFF)
@@ -169,8 +187,9 @@ class DesktopView(context: Context) : View(context) {
             }
         }
 
+        val decMs = (System.nanoTime() - t0) / 1_000_000f
         postInvalidateOnAnimation()
-        inputListener?.onFrameRendered()
+        inputListener?.onFrameRendered(seq, decMs)
     }
 
     fun updateVideoDimensions(w: Int, h: Int) {

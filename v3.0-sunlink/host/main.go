@@ -27,7 +27,15 @@ func main() {
 
 	portFlag := flag.Int("port", 0, "HTTP listen port (default 8765)")
 	headless := flag.Bool("headless", false, "Run without system tray icon")
+	noElevate := flag.Bool("no-elevate", false, "Do not auto-prompt for Administrator privileges")
+	elevatedTry := flag.Bool("elevated-try", false, "Internal elevation guard")
 	flag.Parse()
+
+	if !*headless && !*noElevate && !*elevatedTry && !isRunningAsAdmin() {
+		if relaunchAsAdminWithArgs("-elevated-try") {
+			os.Exit(0)
+		}
+	}
 
 	settings := loadSettings()
 	port := settings.Port

@@ -103,23 +103,69 @@ class RemoteActivity : AppCompatActivity() {
     private lateinit var termInput: EditText
     private var termWs: WebSocket? = null
 
-    // Desktop WS
+    // Desktop WS & Live Telemetry State
     private var desktopWs: WebSocket? = null
+    @Volatile private var wsConnected = false
+    @Volatile private var lastRxAtMs = 0L
     private var monitorId = 0
-    private var scale = 0.80
-    private var quality = 65
-    private var fps = 28
-    private var bitrateKbps = 1800
+    private var scale = 0.85
+    private var quality = 68
+    private var fps = 45
+    private var bitrateKbps = 2800
     private var useH264 = true
     private var audioEnabled = false
     private var privacyEnabled = false
     private var syncScreenOff = true
+    private var showHud = true
     private var desktopPaused = false
     private var monitors = mutableListOf<Pair<Int, String>>()
 
+    private lateinit var hudLabel: TextView
+    @Volatile private var statMode = "x264零延迟"
+    @Volatile private var statCapMs = 0f
+    @Volatile private var statEncMs = 0f
+    @Volatile private var statDecMs = 0f
+    @Volatile private var statInCodec = 0
+    @Volatile private var statFrameKB = 0f
+    @Volatile private var statRttMs = 0L
+    private val renderedCounter = java.util.concurrent.atomic.AtomicInteger(0)
+    private val rxBytesCounter = java.util.concurrent.atomic.AtomicLong(0)
+    private var lastHudTickMs = System.currentTimeMillis()
+
     private val ui = Handler(Looper.getMainLooper())
-    private var reconnectDelayMs = 1000L
+    private var reconnectDelayMs = 500L
     private var destroyed = false
+    private val reconnectRunnable = Runnable { connectDesktopWS() }
+
+    private val hudTicker = object : Runnable {
+        override fun run() {
+            if (destroyed) return
+            val now = System.currentTimeMillis()
+            if (wsConnected && !desktopPaused) {
+                sendDesktopJson(JSONObject().put("type", "ping_rtt").put("t", now))
+            }
+            if (showHud && ::hudLabel.isInitialized && hudLabel.visibility == View.VISIBLE) {
+                val dtSec = ((now - lastHudTickMs).coerceAtLeast(100L)) / 1000f
+                lastHudTickMs = now
+                val frames = renderedCounter.getAndSet(0)
+                val bytes = rxBytesCounter.getAndSet(0L)
+                val realFps = (frames / dtSec).toInt()
+                val mbps = (bytes * 8f) / (dtSec * 1_000_000f)
+                val res = if (videoW > 0 && videoH > 0) "${videoW}x${videoH}" else "--"
+                val qInfo = if (useH264) "(滞${statInCodec}帧)" else ""
+                hudLabel.text = String.format(
+                    "%s %s | %d FPS | RTT %dms\n抓屏 %.1fms | 编码 %.1fms | 解码 %.1fms%s | %.1fKB (%.2fMbps)",
+                    statMode, res, realFps, statRttMs,
+                    statCapMs, statEncMs, statDecMs, qInfo, statFrameKB, mbps
+                )
+            } else {
+                lastHudTickMs = now
+                renderedCounter.set(0)
+                rxBytesCounter.set(0L)
+            }
+            ui.postDelayed(this, 800L)
+        }
+    }
 
     private val uploadPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) uploadSelectedUri(uri)
@@ -133,28 +179,38 @@ class RemoteActivity : AppCompatActivity() {
         baseUrl = intent.getStringExtra("base_url") ?: ""
         sessionToken = intent.getStringExtra("session_token") ?: ""
 
-        h264Decoder = H264Decoder {
-            sendDesktopJson(JSONObject().put("type", "ack"))
+        h264Decoder = H264Decoder { seq, decMs, inCodec ->
+            statDecMs = decMs
+            statInCodec = inCodec
+            renderedCounter.incrementAndGet()
+            sendDesktopJson(JSONObject().put("type", "ack").put("seq", seq))
         }
 
         buildUI()
         focusImeProxy()
         connectDesktopWS()
+        ui.postDelayed(hudTicker, 800L)
     }
 
-    override fun onStart() {
-        super.onStart()
-        // When waking tablet/phone back up, automatically wake the PC display so user can input password/control
-        if (desktopWs != null) {
+    override fun onResume() {
+        super.onResume()
+        ui.removeCallbacks(reconnectRunnable)
+        reconnectDelayMs = 300L
+        val stale = !wsConnected || desktopWs == null || (System.currentTimeMillis() - lastRxAtMs > 10_000L)
+        if (stale) {
+            connectDesktopWS()
+        } else {
             sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display"))
+            sendDesktopConfig()
         }
+        focusImeProxy()
     }
 
     override fun onStop() {
         super.onStop()
-        // Sync screen-off: when tablet/phone turns off screen or goes background, turn off PC display backlight
+        // Sync screen-off + physical tamper lock guard on host PC
         if (syncScreenOff && !isChangingConfigurations && !isFinishing) {
-            sendDesktopJson(JSONObject().put("type", "power").put("action", "monitor_off"))
+            sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off"))
         }
     }
 
@@ -249,7 +305,21 @@ class RemoteActivity : AppCompatActivity() {
 
         desktopToolsGroup.addView(makeChip("右键", "#1E293B") { sendMouseBtn("right", "click"); focusImeProxy() })
         desktopToolsGroup.addView(makeChip("双击", "#1E293B") { sendMouseBtn("left", "dblclick"); focusImeProxy() })
+        desktopToolsGroup.addView(makeChip("✂️截屏", "#1E293B") {
+            sendHotkey(listOf("win", "shift", "s"))
+            toast("已触发电脑截屏 (按 Esc 退出)")
+            focusImeProxy()
+        })
         desktopToolsGroup.addView(makeChip("Esc", "#1E293B") { sendKey("escape"); focusImeProxy() })
+
+        lateinit var hudBtn: Button
+        hudBtn = makeChip("📊诊断", "#1D4ED8") {
+            showHud = !showHud
+            hudLabel.visibility = if (showHud) View.VISIBLE else View.GONE
+            hudBtn.background = chipBg(if (showHud) "#1D4ED8" else "#1E293B")
+            focusImeProxy()
+        }
+        desktopToolsGroup.addView(hudBtn)
         desktopToolsGroup.addView(makeChip("⌨️软键盘", "#1E293B") {
             kbdBar.visibility = if (kbdBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             if (kbdBar.visibility == View.VISIBLE) {
@@ -433,8 +503,11 @@ class RemoteActivity : AppCompatActivity() {
                 override fun onWheel(dy: Int, dx: Int) {
                     sendDesktopJson(JSONObject().put("type", "wheel").put("dy", dy).put("dx", dx))
                 }
-                override fun onFrameRendered() {
-                    sendDesktopJson(JSONObject().put("type", "ack"))
+                override fun onFrameRendered(seq: Int, decMs: Float) {
+                    statDecMs = decMs
+                    statInCodec = 0
+                    renderedCounter.incrementAndGet()
+                    sendDesktopJson(JSONObject().put("type", "ack").put("seq", seq))
                 }
                 override fun onCanvasInteracted() {
                     if (kbdBar.visibility != View.VISIBLE) {
@@ -444,6 +517,31 @@ class RemoteActivity : AppCompatActivity() {
             }
         }
         videoStage.addView(desktopView)
+
+        hudLabel = TextView(this).apply {
+            text = "正在测量实时延迟与帧率..."
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            isClickable = false
+            isFocusable = false
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#B80F172A"))
+                cornerRadius = dp(6).toFloat()
+                setStroke(dp(1), Color.parseColor("#4438BDF8"))
+            }
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply {
+                topMargin = dp(8)
+                leftMargin = dp(8)
+            }
+            visibility = if (showHud) View.VISIBLE else View.GONE
+        }
+        videoStage.addView(hudLabel)
         col.addView(videoStage)
 
         // Optional On-Screen Soft Keyboard & Hotkey Drawer (for phone use without physical keyboard)
@@ -609,29 +707,39 @@ class RemoteActivity : AppCompatActivity() {
         if (tab == "terminal" && termWs == null) connectTerminalWS()
     }
 
+    private fun clearImeComposing() {
+        if (!::imeProxy.isInitialized) return
+        val s = imeProxy.text ?: return
+        if (s.isNotEmpty()) {
+            suppressProxyWatcher = true
+            s.clear()
+            suppressProxyWatcher = false
+        }
+    }
+
     // --- Hardware Keyboard + Native Chinese IME Coexistence ---
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (panelDesktop.visibility == View.VISIBLE && currentFocus != imeInput) {
-            // Ensure imeProxy holds focus so Chinese IME stays active for physical keyboard
             if (currentFocus != imeProxy) {
                 imeProxy.requestFocus()
             }
 
-            // While Chinese IME is actively composing pinyin, let the tablet's IME handle
-            // candidate selection (Space, 1-9, Backspace, Enter, Arrows, Esc) naturally!
-            if (isImeComposing()) {
-                return super.dispatchKeyEvent(event)
-            }
+            val keyCode = event.keyCode
 
+            // 1. Hardware PrintScreen & Ctrl/Alt/Meta hotkeys ALWAYS take priority (never swallowed by IME!)
             if (event.action == KeyEvent.ACTION_DOWN) {
-                val keyCode = event.keyCode
-                // Native Escape interception when not composing pinyin -> exits Windows screenshots!
-                if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
-                    sendKey("escape")
+                if (keyCode == KeyEvent.KEYCODE_SYSRQ) {
+                    clearImeComposing()
+                    val keys = mutableListOf<String>()
+                    if (event.isCtrlPressed) keys.add("ctrl")
+                    if (event.isAltPressed) keys.add("alt")
+                    if (event.isShiftPressed) keys.add("shift")
+                    if (event.isMetaPressed) keys.add("win")
+                    keys.add("printscreen")
+                    if (keys.size == 1) sendKey("printscreen") else sendHotkey(keys)
                     return true
                 }
 
-                // Hotkey combos with Ctrl / Alt / Meta -> atomic hotkey to Windows
                 if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
                     if (keyCode == KeyEvent.KEYCODE_CTRL_LEFT || keyCode == KeyEvent.KEYCODE_CTRL_RIGHT ||
                         keyCode == KeyEvent.KEYCODE_ALT_LEFT || keyCode == KeyEvent.KEYCODE_ALT_RIGHT ||
@@ -640,28 +748,41 @@ class RemoteActivity : AppCompatActivity() {
                     ) {
                         return super.dispatchKeyEvent(event)
                     }
-                    val keys = mutableListOf<String>()
-                    if (event.isCtrlPressed) keys.add("ctrl")
-                    if (event.isAltPressed) keys.add("alt")
-                    if (event.isShiftPressed) keys.add("shift")
-                    if (event.isMetaPressed) keys.add("win")
                     val mainKey = mapSpecialKey(keyCode) ?: keyCodeToAsciiName(keyCode)
                     if (mainKey != null) {
+                        clearImeComposing()
+                        val keys = mutableListOf<String>()
+                        if (event.isCtrlPressed) keys.add("ctrl")
+                        if (event.isAltPressed) keys.add("alt")
+                        if (event.isShiftPressed) keys.add("shift")
+                        if (event.isMetaPressed) keys.add("win")
                         keys.add(mainKey)
                         sendHotkey(keys)
                         return true
                     }
                 }
+            }
 
-                // Special non-printable keys (Enter, Backspace, Tab, Arrows, Delete, F1-F12)
-                // Note: Space & printable letters/numbers are NOT intercepted here so they flow
-                // into imeProxy for Chinese Pinyin IME & English input!
+            // 2. While Chinese IME is actively composing pinyin, let tablet IME handle candidate selection
+            if (isImeComposing()) {
+                return super.dispatchKeyEvent(event)
+            }
+
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                // Native Escape interception when not composing pinyin -> exits Windows screenshots!
+                if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                    sendKey("escape")
+                    return true
+                }
+
                 val special = mapNonPrintableSpecialKey(keyCode)
                 if (special != null) {
                     sendKey(special)
                     return true
                 }
-            } else if (event.action == KeyEvent.ACTION_UP && event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            } else if (event.action == KeyEvent.ACTION_UP &&
+                (keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_SYSRQ)
+            ) {
                 return true
             }
         }
@@ -675,10 +796,24 @@ class RemoteActivity : AppCompatActivity() {
         if (code in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
             return ('0' + (code - KeyEvent.KEYCODE_0)).toString()
         }
-        return null
+        return when (code) {
+            KeyEvent.KEYCODE_MINUS -> "-"
+            KeyEvent.KEYCODE_EQUALS -> "="
+            KeyEvent.KEYCODE_LEFT_BRACKET -> "["
+            KeyEvent.KEYCODE_RIGHT_BRACKET -> "]"
+            KeyEvent.KEYCODE_BACKSLASH -> "\\"
+            KeyEvent.KEYCODE_SEMICOLON -> ";"
+            KeyEvent.KEYCODE_APOSTROPHE -> "'"
+            KeyEvent.KEYCODE_COMMA -> ","
+            KeyEvent.KEYCODE_PERIOD -> "."
+            KeyEvent.KEYCODE_SLASH -> "/"
+            KeyEvent.KEYCODE_GRAVE -> "`"
+            else -> null
+        }
     }
 
     private fun mapNonPrintableSpecialKey(code: Int): String? = when (code) {
+        KeyEvent.KEYCODE_SYSRQ -> "printscreen"
         KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "enter"
         KeyEvent.KEYCODE_DEL -> "backspace"
         KeyEvent.KEYCODE_FORWARD_DEL -> "delete"
@@ -721,20 +856,34 @@ class RemoteActivity : AppCompatActivity() {
         val req = Request.Builder().url(url).build()
         desktopWs = HostStore.httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                reconnectDelayMs = 1000L
+                wsConnected = true
+                lastRxAtMs = System.currentTimeMillis()
+                reconnectDelayMs = 400L
                 ui.post { statusLabel.text = "🟢 $hostName" }
                 sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display"))
                 sendDesktopConfig()
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                lastRxAtMs = System.currentTimeMillis()
                 val arr = bytes.toByteArray()
                 if (arr.isEmpty()) return
-                when (arr[0].toInt() and 0xFF) {
-                    0x04 -> {
-                        if (arr.size >= 6) {
+                val ftype = arr[0].toInt() and 0xFF
+                when (ftype) {
+                    0x04, 0x06 -> {
+                        val hdrLen = if (ftype == 0x06) 12 else 6
+                        if (arr.size > hdrLen) {
+                            rxBytesCounter.addAndGet(arr.size.toLong())
+                            statFrameKB = arr.size / 1024f
+                            statMode = "x264零延迟"
                             val w = ((arr[2].toInt() and 0xFF) shl 8) or (arr[3].toInt() and 0xFF)
                             val h = ((arr[4].toInt() and 0xFF) shl 8) or (arr[5].toInt() and 0xFF)
+                            if (ftype == 0x06) {
+                                val capT = ((arr[8].toInt() and 0xFF) shl 8) or (arr[9].toInt() and 0xFF)
+                                val encT = ((arr[10].toInt() and 0xFF) shl 8) or (arr[11].toInt() and 0xFF)
+                                statCapMs = capT / 10f
+                                statEncMs = encT / 10f
+                            }
                             if (w != videoW || h != videoH || !desktopView.h264OverlayMode) {
                                 videoW = w
                                 videoH = h
@@ -745,7 +894,6 @@ class RemoteActivity : AppCompatActivity() {
                                 }
                             }
                             if (!h264Decoder.decodePacket(arr)) {
-                                // Fallback seamlessly to dirty-tile JPEG if device codec rejects stream
                                 useH264 = false
                                 ui.post { desktopView.h264OverlayMode = false }
                                 sendDesktopConfig()
@@ -755,7 +903,18 @@ class RemoteActivity : AppCompatActivity() {
                     0x05 -> {
                         if (audioEnabled) audioPlayer.playPacket(arr)
                     }
-                    0x01, 0x02 -> {
+                    0x01, 0x02, 0x07, 0x08 -> {
+                        rxBytesCounter.addAndGet(arr.size.toLong())
+                        statFrameKB = arr.size / 1024f
+                        statMode = "TurboJPEG分块"
+                        if (arr.size >= 12 && (ftype == 0x07 || ftype == 0x08)) {
+                            videoW = ((arr[2].toInt() and 0xFF) shl 8) or (arr[3].toInt() and 0xFF)
+                            videoH = ((arr[4].toInt() and 0xFF) shl 8) or (arr[5].toInt() and 0xFF)
+                            val capT = ((arr[8].toInt() and 0xFF) shl 8) or (arr[9].toInt() and 0xFF)
+                            val encT = ((arr[10].toInt() and 0xFF) shl 8) or (arr[11].toInt() and 0xFF)
+                            statCapMs = capT / 10f
+                            statEncMs = encT / 10f
+                        }
                         if (desktopView.h264OverlayMode) {
                             ui.post { desktopView.h264OverlayMode = false }
                         }
@@ -766,10 +925,17 @@ class RemoteActivity : AppCompatActivity() {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                lastRxAtMs = System.currentTimeMillis()
                 try {
                     val o = JSONObject(text)
                     when (o.optString("type")) {
                         "ping" -> sendDesktopJson(JSONObject().put("type", "pong"))
+                        "pong_rtt" -> {
+                            val sent = o.optLong("t", 0L)
+                            if (sent > 0L) {
+                                statRttMs = (System.currentTimeMillis() - sent).coerceAtLeast(1L)
+                            }
+                        }
                         "monitors" -> {
                             val arr = o.optJSONArray("monitors") ?: return
                             monitors.clear()
@@ -784,10 +950,12 @@ class RemoteActivity : AppCompatActivity() {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (webSocket === desktopWs) wsConnected = false
                 scheduleReconnect(code)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (webSocket === desktopWs) wsConnected = false
                 scheduleReconnect(0)
             }
         })
@@ -797,8 +965,9 @@ class RemoteActivity : AppCompatActivity() {
         if (destroyed || code == 4001) return
         ui.post {
             statusLabel.text = "🔴 重连中..."
-            ui.postDelayed({ connectDesktopWS() }, reconnectDelayMs)
-            reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(8000L)
+            ui.removeCallbacks(reconnectRunnable)
+            ui.postDelayed(reconnectRunnable, reconnectDelayMs)
+            reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(5000L)
         }
     }
 
@@ -843,9 +1012,9 @@ class RemoteActivity : AppCompatActivity() {
 
     private fun openPowerDialog() {
         val opts = arrayOf(
-            "🌙 关闭电脑屏幕（仅熄屏不锁机）",
+            "🌙 安全熄屏（关屏+有人碰电脑自动锁屏，平板随时唤醒）",
             "☀️ 点亮 / 唤醒电脑屏幕",
-            "🔒 锁定电脑（Win+L）",
+            "🔒 立即锁定电脑（Win+L 系统锁屏）",
             "🔄 重启电脑（需二次确认）",
             "⏻ 关闭电脑（需二次确认）"
         )
@@ -853,7 +1022,7 @@ class RemoteActivity : AppCompatActivity() {
             .setTitle("⚡ 远程电源与屏幕控制")
             .setItems(opts) { _, which ->
                 when (which) {
-                    0 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "monitor_off")); toast("已关闭电脑屏幕") }
+                    0 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off")); toast("已开启电脑安全熄屏保护") }
                     1 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display")); toast("已点亮电脑屏幕") }
                     2 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "lock")); toast("已锁定电脑") }
                     3 -> confirmPower("restart", "确定要重启远程电脑吗？")
@@ -888,11 +1057,12 @@ class RemoteActivity : AppCompatActivity() {
     // --- Settings & Clipboard Dialogs ---
     private fun openSettingsDialog() {
         val items = mutableListOf<String>()
-        items.add("画质：超清 H.264 (100%缩放 / 3Mbps / 30FPS)")
-        items.add("画质：均衡流畅 H.264 (80%缩放 / 1.8Mbps / 28FPS)")
-        items.add("画质：省流量极速 H.264 (65%缩放 / 1.0Mbps / 24FPS)")
-        items.add("切换编码：当前为 ${if (useH264) "H.264 视频流" else "分块图片流"}（点击切换）")
-        items.add("同步熄屏：${if (syncScreenOff) "已开启（平板熄屏时电脑自动熄屏）" else "已关闭"}（点击切换）")
+        items.add("⚡ 局域网原画 60帧 x264 (100%原生 / 6.0Mbps / 60FPS)")
+        items.add("🚀 均衡高清 45帧 x264 (85%缩放 / 2.8Mbps / 45FPS)")
+        items.add("🌐 外网穿透流畅 30帧 x264 (70%缩放 / 1.5Mbps / 30FPS)")
+        items.add("🖼️ 极速分块流 SIMD TurboJPEG (80%缩放 / 45FPS)")
+        items.add("切换编码：当前为 ${if (useH264) "x264 零延迟视频流" else "TurboJPEG 分块流"}（点击切换）")
+        items.add("同步安全熄屏：${if (syncScreenOff) "已开启（平板熄屏关电脑屏，外人碰电脑自动锁机）" else "已关闭"}")
         for ((id, name) in monitors) {
             items.add("切换显示器：$name [$id]")
         }
@@ -900,19 +1070,26 @@ class RemoteActivity : AppCompatActivity() {
             .setTitle("画面、编码与显示器设置")
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
-                    0 -> { useH264 = true; scale = 1.00; bitrateKbps = 3000; fps = 30 }
-                    1 -> { useH264 = true; scale = 0.80; bitrateKbps = 1800; fps = 28 }
-                    2 -> { useH264 = true; scale = 0.65; bitrateKbps = 1000; fps = 24 }
+                    0 -> { useH264 = true; scale = 1.00; bitrateKbps = 6000; fps = 60 }
+                    1 -> { useH264 = true; scale = 0.85; bitrateKbps = 2800; fps = 45 }
+                    2 -> { useH264 = true; scale = 0.70; bitrateKbps = 1500; fps = 30 }
                     3 -> {
+                        useH264 = false
+                        scale = 0.80
+                        quality = 70
+                        fps = 45
+                        desktopView.h264OverlayMode = false
+                    }
+                    4 -> {
                         useH264 = !useH264
                         if (!useH264) desktopView.h264OverlayMode = false
                     }
-                    4 -> {
+                    5 -> {
                         syncScreenOff = !syncScreenOff
-                        toast(if (syncScreenOff) "已开启同步熄屏" else "已关闭同步熄屏")
+                        toast(if (syncScreenOff) "已开启同步安全熄屏" else "已关闭同步熄屏")
                     }
                     else -> {
-                        val mIdx = which - 5
+                        val mIdx = which - 6
                         if (mIdx in monitors.indices) monitorId = monitors[mIdx].first
                     }
                 }
@@ -1180,6 +1357,8 @@ class RemoteActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         destroyed = true
+        ui.removeCallbacks(hudTicker)
+        ui.removeCallbacks(reconnectRunnable)
         desktopWs?.close(1000, "closed")
         termWs?.close(1000, "closed")
         h264Decoder.release()

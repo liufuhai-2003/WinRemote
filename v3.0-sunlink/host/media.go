@@ -1,83 +1,163 @@
 package main
 
 /*
-#cgo CXXFLAGS: -fno-exceptions -fno-rtti
-#cgo LDFLAGS: -lole32 -loleaut32 -lmfplat -lmfuuid -lpropsys
+#cgo CXXFLAGS: -O3 -fno-exceptions -fno-rtti -DTURBOJPEG_STATIC
+#cgo LDFLAGS: -lx264 -lturbojpeg -lole32 -loleaut32 -lpropsys
 #include "media_win.h"
 */
 import "C"
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
 	"unsafe"
 )
 
 const (
-	FrameTypeH264  = 0x04
-	FrameTypeAudio = 0x05
+	FrameTypeH264      = 0x04
+	FrameTypeAudio     = 0x05
+	FrameTypeH264V2    = 0x06
+	FrameTypeJpegFull2 = 0x07
+	FrameTypeTilesV2   = 0x08
 )
 
-type H264Encoder struct {
-	ctx    *C.H264EncoderCtx
-	width  int
-	height int
-	fps    int
-	kbps   int
+var codecMu sync.Mutex
+
+func FastFrameHash(bgra []byte, w, h int) uint32 {
+	if len(bgra) < w*h*4 || w <= 0 || h <= 0 {
+		return 0
+	}
+	return uint32(C.sl_fast_frame_hash(
+		(*C.uint8_t)(unsafe.Pointer(&bgra[0])),
+		C.int(w),
+		C.int(h),
+		C.int(w*4),
+	))
 }
 
-func NewH264Encoder(width, height, fps, kbps int) (*H264Encoder, error) {
-	w := width &^ 1
-	h := height &^ 1
-	c := C.h264_create(C.int(w), C.int(h), C.int(fps), C.int(kbps*1000))
-	if c == nil {
-		return nil, fmt.Errorf("media foundation h264_create failed")
-	}
-	return &H264Encoder{ctx: c, width: w, height: h, fps: fps, kbps: kbps}, nil
+func ReleaseVideoCodecs() {
+	codecMu.Lock()
+	defer codecMu.Unlock()
+	C.sl_release_video_codecs()
 }
 
-func (e *H264Encoder) Close() {
-	if e != nil && e.ctx != nil {
-		C.h264_destroy(e.ctx)
-		e.ctx = nil
+// EncodeH264V2 scales & encodes BGRA via static libx264 (0-frame-delay zerolatency)
+// into [0x06][flags:u8][w:u16][h:u16][seq:u16][capTenthsMs:u16][encTenthsMs:u16][annex_b...] (12-byte header).
+func EncodeH264V2(
+	bgra []byte,
+	srcW, srcH, dstW, dstH, fps, kbps int,
+	forceKey bool,
+	seq uint16,
+	capTenthsMs uint16,
+) (pkt []byte, encTenthsMs uint16, err error) {
+	dstW &= ^1
+	dstH &= ^1
+	if len(bgra) < srcW*srcH*4 || dstW < 64 || dstH < 64 {
+		return nil, 0, fmt.Errorf("invalid frame size")
 	}
-}
+	codecMu.Lock()
+	defer codecMu.Unlock()
 
-// EncodeBGRAScaled scales and encodes top-down BGRA directly in C++ into [0x04][isKey:u8][w:u16][h:u16][annex_b...]
-func (e *H264Encoder) EncodeBGRAScaled(bgra []byte, srcW, srcH int, forceKey bool) ([]byte, error) {
-	if e == nil || e.ctx == nil || len(bgra) < srcW*srcH*4 {
-		return nil, fmt.Errorf("invalid h264 encoder state")
-	}
 	var outPtr *C.uint8_t
 	var isKey C.int
 	fk := C.int(0)
 	if forceKey {
 		fk = 1
 	}
-	n := C.h264_encode_bgra_scaled(
-		e.ctx,
+	tEnc := nowMicros()
+	n := C.sl_encode_h264_frame(
 		(*C.uint8_t)(unsafe.Pointer(&bgra[0])),
+		C.int(srcW*4),
 		C.int(srcW),
 		C.int(srcH),
+		C.int(dstW),
+		C.int(dstH),
+		C.int(fps),
+		C.int(kbps),
 		fk,
 		&outPtr,
 		&isKey,
 	)
+	encTenths := clampTenthsMs(nowMicros() - tEnc)
 	if n < 0 {
-		return nil, fmt.Errorf("h264_encode_bgra err=%d", int(n))
+		return nil, encTenths, fmt.Errorf("x264 encode err=%d", int(n))
 	}
 	if n == 0 || outPtr == nil {
-		return nil, nil
+		return nil, encTenths, nil
 	}
 
-	pkt := make([]byte, 6+int(n))
-	pkt[0] = FrameTypeH264
+	pkt = make([]byte, 12+int(n))
+	pkt[0] = FrameTypeH264V2
 	if isKey != 0 {
 		pkt[1] = 1
 	}
-	binary.BigEndian.PutUint16(pkt[2:4], uint16(e.width))
-	binary.BigEndian.PutUint16(pkt[4:6], uint16(e.height))
-	copy(pkt[6:], unsafe.Slice((*byte)(unsafe.Pointer(outPtr)), int(n)))
-	return pkt, nil
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(dstW))
+	binary.BigEndian.PutUint16(pkt[4:6], uint16(dstH))
+	binary.BigEndian.PutUint16(pkt[6:8], seq)
+	binary.BigEndian.PutUint16(pkt[8:10], capTenthsMs)
+	binary.BigEndian.PutUint16(pkt[10:12], encTenths)
+	copy(pkt[12:], unsafe.Slice((*byte)(unsafe.Pointer(outPtr)), int(n)))
+	return pkt, encTenths, nil
+}
+
+// EncodeTilesV2 scales, diffs 96x96 tiles, and encodes via SIMD libturbojpeg
+// into [0x07][0][w:u16][h:u16][seq:u16][cap:u16][enc:u16][jpeg...] (full)
+// or   [0x08][0][w:u16][h:u16][seq:u16][cap:u16][enc:u16][count:u16][tiles...] (dirty tiles).
+func EncodeTilesV2(
+	bgra []byte,
+	srcW, srcH, dstW, dstH, quality int,
+	forceFull bool,
+	seq uint16,
+	capTenthsMs uint16,
+) (pkt []byte, encTenthsMs uint16, err error) {
+	if len(bgra) < srcW*srcH*4 || dstW < 16 || dstH < 16 {
+		return nil, 0, fmt.Errorf("invalid frame size")
+	}
+	codecMu.Lock()
+	defer codecMu.Unlock()
+
+	var outPtr *C.uint8_t
+	ff := C.int(0)
+	if forceFull {
+		ff = 1
+	}
+	tEnc := nowMicros()
+	n := C.sl_encode_tiles_frame(
+		(*C.uint8_t)(unsafe.Pointer(&bgra[0])),
+		C.int(srcW*4),
+		C.int(srcW),
+		C.int(srcH),
+		C.int(dstW),
+		C.int(dstH),
+		C.int(quality),
+		ff,
+		&outPtr,
+	)
+	encTenths := clampTenthsMs(nowMicros() - tEnc)
+	if n < 0 {
+		return nil, encTenths, fmt.Errorf("turbojpeg encode err=%d", int(n))
+	}
+	if n == 0 || outPtr == nil {
+		return nil, encTenths, nil
+	}
+
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(outPtr)), int(n))
+	isFull := raw[0] == 1
+	body := raw[1:]
+	pkt = make([]byte, 12+len(body))
+	if isFull {
+		pkt[0] = FrameTypeJpegFull2
+	} else {
+		pkt[0] = FrameTypeTilesV2
+	}
+	pkt[1] = 0
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(dstW))
+	binary.BigEndian.PutUint16(pkt[4:6], uint16(dstH))
+	binary.BigEndian.PutUint16(pkt[6:8], seq)
+	binary.BigEndian.PutUint16(pkt[8:10], capTenthsMs)
+	binary.BigEndian.PutUint16(pkt[10:12], encTenths)
+	copy(pkt[12:], body)
+	return pkt, encTenths, nil
 }
 
 type AudioCapturer struct {
@@ -92,7 +172,7 @@ func NewAudioCapturer() (*AudioCapturer, error) {
 	}
 	return &AudioCapturer{
 		ctx: c,
-		buf: make([]byte, 4800), // up to 100ms of 24kHz mono PCM16
+		buf: make([]byte, 4800),
 	}, nil
 }
 
@@ -103,7 +183,6 @@ func (a *AudioCapturer) Close() {
 	}
 }
 
-// ReadPacket returns [0x05][sampleRate:u16][channels:u8][pcm16...] or nil if no audio ready.
 func (a *AudioCapturer) ReadPacket() []byte {
 	if a == nil || a.ctx == nil {
 		return nil

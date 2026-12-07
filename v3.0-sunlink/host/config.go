@@ -14,7 +14,7 @@ import (
 
 const (
 	DefaultPort = 8765
-	AppVersion  = "3.1.0"
+	AppVersion  = "3.2.0"
 	AutoRunKey  = `Software\Microsoft\Windows\CurrentVersion\Run`
 	AutoRunName = "FullsunSunLinkHost"
 )
@@ -177,6 +177,10 @@ func isRunningAsAdmin() bool {
 }
 
 func relaunchAsAdmin() bool {
+	return relaunchAsAdminWithArgs("")
+}
+
+func relaunchAsAdminWithArgs(args string) bool {
 	exe, err := os.Executable()
 	if err != nil {
 		return false
@@ -184,11 +188,16 @@ func relaunchAsAdmin() bool {
 	verb, _ := syscall.UTF16PtrFromString("runas")
 	file, _ := syscall.UTF16PtrFromString(exe)
 	dir, _ := syscall.UTF16PtrFromString(filepath.Dir(exe))
+	var argPtr uintptr
+	if args != "" {
+		p, _ := syscall.UTF16PtrFromString(args)
+		argPtr = uintptr(unsafe.Pointer(p))
+	}
 	r, _, _ := procShellExecW.Call(
 		0,
 		uintptr(unsafe.Pointer(verb)),
 		uintptr(unsafe.Pointer(file)),
-		0,
+		argPtr,
 		uintptr(unsafe.Pointer(dir)),
 		1, // SW_SHOWNORMAL
 	)

@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -22,20 +23,68 @@ const (
 	HWND_BROADCAST      = 0xFFFF
 	WM_SYSCOMMAND       = 0x0112
 	SC_MONITORPOWER     = 0xF170
-	ES_SYSTEM_REQUIRED  = 0x00000001
-	ES_DISPLAY_REQUIRED = 0x00000002
-	WM_CLOSE            = 0x0010
+	ES_SYSTEM_REQUIRED   = 0x00000001
+	ES_DISPLAY_REQUIRED  = 0x00000002
+	ES_AWAYMODE_REQUIRED = 0x00000040
+	ES_CONTINUOUS        = 0x80000000
+	WM_CLOSE             = 0x0010
 )
 
 var (
-	procSetLayeredAttr    = modUser32.NewProc("SetLayeredWindowAttributes")
-	procSetDisplayAffin   = modUser32.NewProc("SetWindowDisplayAffinity")
-	procPostMessageW      = modUser32.NewProc("PostMessageW")
-	procSendNotifyMsgW    = modUser32.NewProc("SendNotifyMessageW")
-	procLockWorkStation   = modUser32.NewProc("LockWorkStation")
-	procGetStockObject    = modGdi32.NewProc("GetStockObject")
-	procSetThreadExecSt   = modKernel32.NewProc("SetThreadExecutionState")
+	procSetLayeredAttr  = modUser32.NewProc("SetLayeredWindowAttributes")
+	procSetDisplayAffin = modUser32.NewProc("SetWindowDisplayAffinity")
+	procPostMessageW    = modUser32.NewProc("PostMessageW")
+	procSendNotifyMsgW  = modUser32.NewProc("SendNotifyMessageW")
+	procLockWorkStation = modUser32.NewProc("LockWorkStation")
+	procGetLastInput    = modUser32.NewProc("GetLastInputInfo")
+	procGetStockObject  = modGdi32.NewProc("GetStockObject")
+	procSetThreadExecSt = modKernel32.NewProc("SetThreadExecutionState")
 )
+
+type lastInputInfo struct {
+	cbSize uint32
+	dwTime uint32
+}
+
+func getLastInputTick() uint32 {
+	var lii lastInputInfo
+	lii.cbSize = uint32(unsafe.Sizeof(lii))
+	r, _, _ := procGetLastInput.Call(uintptr(unsafe.Pointer(&lii)))
+	if r == 0 {
+		return 0
+	}
+	return lii.dwTime
+}
+
+var (
+	guardMu           sync.Mutex
+	syncGuardActive   bool
+	userPrivacyActive bool
+	lastRemoteInputAt time.Time
+)
+
+func NotifyRemoteInput() {
+	guardMu.Lock()
+	lastRemoteInputAt = time.Now()
+	guardMu.Unlock()
+}
+
+func SetUserPrivacyScreen(enable bool) {
+	guardMu.Lock()
+	userPrivacyActive = enable
+	keepOverlay := enable || syncGuardActive
+	guardMu.Unlock()
+	SetPrivacyScreen(keepOverlay)
+}
+
+func ClearSessionPowerState() {
+	guardMu.Lock()
+	syncGuardActive = false
+	userPrivacyActive = false
+	guardMu.Unlock()
+	SetPrivacyScreen(false)
+	procSetThreadExecSt.Call(ES_CONTINUOUS)
+}
 
 var (
 	privacyMu   sync.Mutex
@@ -143,10 +192,13 @@ func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	return r
 }
 
-// ExecutePowerAction handles lock / restart / shutdown / monitor_off / wake_display.
+// ExecutePowerAction handles lock / restart / shutdown / monitor_off / sync_off / wake_display.
 func ExecutePowerAction(action string) {
 	switch action {
 	case "lock":
+		guardMu.Lock()
+		syncGuardActive = false
+		guardMu.Unlock()
 		procLockWorkStation.Call()
 	case "restart":
 		cmd := exec.Command("shutdown", "/r", "/t", "3")
@@ -156,15 +208,84 @@ func ExecutePowerAction(action string) {
 		cmd := exec.Command("shutdown", "/s", "/t", "3")
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		_ = cmd.Start()
-	case "monitor_off":
-		// Turn off display backlight without sleeping the OS
+	case "monitor_off", "sync_off":
+		// Keep CPU + Wi-Fi 100% awake (no Modern Standby disconnect!) while darkening & guarding physical PC
+		procSetThreadExecSt.Call(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
+		SetPrivacyScreen(true)
 		procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
+		startPhysicalTamperGuard()
 	case "wake_display":
-		// Wake display backlight reliably via execution state + monitor power on + harmless Shift key-up + mouse nudge
-		procSetThreadExecSt.Call(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
+		guardMu.Lock()
+		syncGuardActive = false
+		keepPriv := userPrivacyActive
+		lastRemoteInputAt = time.Now()
+		guardMu.Unlock()
+
+		SetPrivacyScreen(keepPriv)
+		procSetThreadExecSt.Call(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
 		procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, ^uintptr(0)) // -1
-		SendKey("shift", "up")
+		NotifyRemoteInput()
 		MoveMouseRel(1, 0)
 		MoveMouseRel(-1, 0)
 	}
+}
+
+func startPhysicalTamperGuard() {
+	guardMu.Lock()
+	if syncGuardActive {
+		guardMu.Unlock()
+		return
+	}
+	syncGuardActive = true
+	lastRemoteInputAt = time.Now()
+	guardMu.Unlock()
+
+	go func() {
+		// Allow 1.1s for monitor_off broadcast & trailing remote packets to settle
+		time.Sleep(1100 * time.Millisecond)
+		baseline := getLastInputTick()
+
+		ticker := time.NewTicker(150 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			guardMu.Lock()
+			active := syncGuardActive
+			remAt := lastRemoteInputAt
+			guardMu.Unlock()
+			if !active {
+				return
+			}
+			cur := getLastInputTick()
+			if cur != 0 && cur != baseline {
+				if time.Since(remAt) < 900*time.Millisecond {
+					// Input came from the trusted remote device — update baseline
+					baseline = cur
+					continue
+				}
+				// Physical keyboard/mouse touched at the PC while tablet is off -> instant Windows Password Lock!
+				guardMu.Lock()
+				syncGuardActive = false
+				keepPriv := userPrivacyActive
+				guardMu.Unlock()
+				SetPrivacyScreen(keepPriv)
+				procLockWorkStation.Call()
+				return
+			}
+		}
+	}()
+}
+
+func nowMicros() int64 {
+	return time.Now().UnixMicro()
+}
+
+func clampTenthsMs(deltaMicros int64) uint16 {
+	if deltaMicros <= 0 {
+		return 0
+	}
+	t := (deltaMicros + 50) / 100
+	if t > 65535 {
+		return 65535
+	}
+	return uint16(t)
 }

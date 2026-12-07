@@ -5,10 +5,13 @@ import android.os.Build
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.InetAddress
+import java.net.Socket
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
@@ -120,7 +123,19 @@ object HostStore {
         val sslContext = SSLContext.getInstance("TLS")
         sslContext.init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
 
+        val tcpNoDelayFactory = object : SocketFactory() {
+            private val delegate = SocketFactory.getDefault()
+            override fun createSocket(): Socket = delegate.createSocket().apply { tcpNoDelay = true }
+            override fun createSocket(host: String, port: Int): Socket = delegate.createSocket(host, port).apply { tcpNoDelay = true }
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+                delegate.createSocket(host, port, localHost, localPort).apply { tcpNoDelay = true }
+            override fun createSocket(host: InetAddress, port: Int): Socket = delegate.createSocket(host, port).apply { tcpNoDelay = true }
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+                delegate.createSocket(address, port, localAddress, localPort).apply { tcpNoDelay = true }
+        }
+
         OkHttpClient.Builder()
+            .socketFactory(tcpNoDelayFactory)
             .sslSocketFactory(sslContext.socketFactory, trustAll)
             .hostnameVerifier { _, _ -> true }
             .connectTimeout(10, TimeUnit.SECONDS)

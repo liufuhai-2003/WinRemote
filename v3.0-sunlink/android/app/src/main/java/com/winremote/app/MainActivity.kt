@@ -44,13 +44,13 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
-            text = "☀️ SunLink  v3.1"
+            text = "☀️ SunLink  v3.2"
             setTextColor(Color.WHITE)
             textSize = 22f
             paint.isFakeBoldText = true
         })
         titleCol.addView(TextView(this).apply {
-            text = "Fullsun 旗舰版 · H.264 视频流 / 音频 / 防窥 / 同步熄屏 · ${HostStore.getDeviceName(this@MainActivity)}"
+            text = "Fullsun 零延迟版 · x264 60帧 / 实时诊断 / 安全熄屏 · ${HostStore.getDeviceName(this@MainActivity)}"
             setTextColor(Color.parseColor("#FBBF24"))
             textSize = 12f
         })

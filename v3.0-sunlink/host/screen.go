@@ -275,7 +275,7 @@ func (s *ScreenCapturer) CaptureRawBGRA(monitorID int) ([]byte, int, int, uint32
 		return nil, 0, 0, 0, fmt.Errorf("GetDIBits failed")
 	}
 
-	return s.rawBGRA, width, height, adler32.Checksum(s.rawBGRA), nil
+	return s.rawBGRA, width, height, FastFrameHash(s.rawBGRA, width, height), nil
 }
 
 // CaptureDelta captures the screen and returns either:

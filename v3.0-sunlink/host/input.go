@@ -173,10 +173,16 @@ var vkMap = map[string]uint16{
 	"tab":         0x09,
 	"enter":       0x0D,
 	"return":      0x0D,
-	"shift":       0x10,
-	"control":     0x11,
-	"ctrl":        0x11,
-	"alt":         0x12,
+	"shift":       0xA0,
+	"lshift":      0xA0,
+	"rshift":      0xA1,
+	"control":     0xA2,
+	"ctrl":        0xA2,
+	"lctrl":       0xA2,
+	"rctrl":       0xA3,
+	"alt":         0xA4,
+	"lalt":        0xA4,
+	"ralt":        0xA5,
 	"pause":       0x13,
 	"capslock":    0x14,
 	"escape":      0x1B,
@@ -196,6 +202,9 @@ var vkMap = map[string]uint16{
 	"arrowdown":   0x28,
 	"down":        0x28,
 	"printscreen": 0x2C,
+	"prtsc":       0x2C,
+	"sysrq":       0x2C,
+	"snapshot":    0x2C,
 	"insert":      0x2D,
 	"delete":      0x2E,
 	"del":         0x2E,
@@ -215,12 +224,32 @@ var vkMap = map[string]uint16{
 	"f10":         0x79,
 	"f11":         0x7A,
 	"f12":         0x7B,
+	";":           0xBA,
+	"=":           0xBB,
+	",":           0xBC,
+	"-":           0xBD,
+	".":           0xBE,
+	"/":           0xBF,
+	"`":           0xC0,
+	"[":           0xDB,
+	"\\":          0xDC,
+	"]":           0xDD,
+	"'":           0xDE,
 }
 
 var extendedVKs = map[uint16]bool{
 	0x21: true, 0x22: true, 0x23: true, 0x24: true,
 	0x25: true, 0x26: true, 0x27: true, 0x28: true,
-	0x2D: true, 0x2E: true, 0x5B: true, 0x5C: true,
+	0x2C: true, 0x2D: true, 0x2E: true, 0x5B: true, 0x5C: true,
+	0xA3: true, 0xA5: true,
+}
+
+func isModifierVK(vk uint16) bool {
+	switch vk {
+	case 0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5:
+		return true
+	}
+	return false
 }
 
 func resolveVK(key string) uint16 {
@@ -282,26 +311,51 @@ func SendKey(key, action string) {
 }
 
 func SendHotkey(keys []string) {
-	var vks []uint16
+	var mods []uint16
+	var triggers []uint16
 	for _, k := range keys {
 		if vk := resolveVK(k); vk != 0 {
-			vks = append(vks, vk)
+			if isModifierVK(vk) {
+				mods = append(mods, vk)
+			} else {
+				triggers = append(triggers, vk)
+			}
 		}
 	}
-	if len(vks) == 0 {
+	if len(mods) == 0 && len(triggers) == 0 {
 		return
 	}
-	downs := make([]winInput, 0, len(vks))
-	ups := make([]winInput, 0, len(vks))
-	for _, vk := range vks {
-		downs = append(downs, vkInput(vk, false))
+	// Press modifiers FIRST so Windows Shell (Win+Shift+S) and global hooks (Ctrl+Alt+A)
+	// register GetAsyncKeyState modifier state before the trigger key arrives!
+	if len(mods) > 0 {
+		modDowns := make([]winInput, 0, len(mods))
+		for _, vk := range mods {
+			modDowns = append(modDowns, vkInput(vk, false))
+		}
+		sendInputs(modDowns)
+		time.Sleep(18 * time.Millisecond)
 	}
-	for i := len(vks) - 1; i >= 0; i-- {
-		ups = append(ups, vkInput(vks[i], true))
+	if len(triggers) > 0 {
+		trigDowns := make([]winInput, 0, len(triggers))
+		trigUps := make([]winInput, 0, len(triggers))
+		for _, vk := range triggers {
+			trigDowns = append(trigDowns, vkInput(vk, false))
+		}
+		for i := len(triggers) - 1; i >= 0; i-- {
+			trigUps = append(trigUps, vkInput(triggers[i], true))
+		}
+		sendInputs(trigDowns)
+		time.Sleep(24 * time.Millisecond)
+		sendInputs(trigUps)
+		time.Sleep(10 * time.Millisecond)
 	}
-	sendInputs(downs)
-	time.Sleep(25 * time.Millisecond)
-	sendInputs(ups)
+	if len(mods) > 0 {
+		modUps := make([]winInput, 0, len(mods))
+		for i := len(mods) - 1; i >= 0; i-- {
+			modUps = append(modUps, vkInput(mods[i], true))
+		}
+		sendInputs(modUps)
+	}
 }
 
 func ReleaseAllInputs() {

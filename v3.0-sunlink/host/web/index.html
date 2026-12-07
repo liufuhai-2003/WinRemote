@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-<title>☀️ SunLink v3.0 · Fullsun 远程控制台</title>
+<title>☀️ SunLink v3.2 · Fullsun 远程控制台</title>
 <style>
 :root{--bg:#0b1120;--panel:#131c31;--panel2:#1e293b;--border:#28354d;--text:#f1f5f9;--muted:#94a3b8;--accent:#3b82f6;--gold:#fbbf24;--green:#22c55e;--red:#ef4444;}
 *{box-sizing:border-box;}
@@ -36,6 +36,7 @@ canvas.hide-cur{cursor:none;}
 .frow:hover{background:#131c31;}
 pre.term{flex:1;margin:8px 0;padding:10px;background:#020617;color:#e2e8f0;font-family:Consolas,monospace;font-size:13px;overflow:auto;white-space:pre-wrap;}
 .exit-fs{position:fixed;top:10px;right:10px;z-index:99;background:rgba(15,23,42,.75);color:#fff;border:1px solid rgba(96,165,250,.5);border-radius:14px;padding:4px 10px;font-size:12px;cursor:pointer;}
+.hud{position:absolute;top:8px;left:8px;z-index:20;pointer-events:none;background:rgba(15,23,42,.78);border:1px solid rgba(56,189,248,.35);border-radius:6px;padding:4px 8px;font:11px/1.45 Consolas,monospace;color:#e2e8f0;white-space:pre;}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#0f172a;border:1px solid var(--border);padding:8px 16px;border-radius:999px;font-size:12px;z-index:100;}
 </style>
 </head>
@@ -43,8 +44,8 @@ pre.term{flex:1;margin:8px 0;padding:10px;background:#020617;color:#e2e8f0;font-
 <!-- Host Manager / Connect Screen -->
 <div id="home-view" class="center-wrap">
   <div class="card">
-    <h1>☀️ SunLink v3.0</h1>
-    <p class="sub">Fullsun 电脑控电脑控制台 · 支持 H.264 视频流 / 音频 / 防窥黑屏 / 文件 / 终端</p>
+    <h1>☀️ SunLink v3.2</h1>
+    <p class="sub">Fullsun 电脑控电脑零延迟控制台 · x264 60帧 / 实时诊断 / 音频 / 防窥 / 安全熄屏</p>
     <div class="row" style="margin-bottom:10px;">
       <input id="in-name" placeholder="电脑名称（如：宿舍电脑）" style="flex:1;" />
       <input id="in-url" placeholder="地址（如 https://frp-use.com:56925）" style="flex:1.6;" />
@@ -70,11 +71,13 @@ pre.term{flex:1;margin:8px 0;padding:10px;background:#020617;color:#e2e8f0;font-
       <button class="chip on" id="b-cur">🖱️双光标</button>
       <button class="chip" id="b-audio">🔇音频:关</button>
       <button class="chip" id="b-priv">🕶️防窥:关</button>
-      <button class="chip" id="b-codec">🎬H.264</button>
+      <button class="chip" id="b-codec">🎬x264</button>
+      <button class="chip" id="b-snip">✂️截屏</button>
+      <button class="chip on" id="b-hud">📊诊断</button>
       <select id="sel-mon" class="chip" style="width:auto;"></select>
       <select id="sel-pow" class="chip" style="width:auto;">
         <option value="">⚡电源指令...</option>
-        <option value="monitor_off">🌙 关闭电脑屏幕</option>
+        <option value="sync_off">🌙 安全熄屏保护</option>
         <option value="wake_display">☀️ 点亮电脑屏幕</option>
         <option value="lock">🔒 锁定电脑</option>
         <option value="restart">🔄 重启电脑</option>
@@ -87,6 +90,7 @@ pre.term{flex:1;margin:8px 0;padding:10px;background:#020617;color:#e2e8f0;font-
   </div>
 
   <div id="p-desk" class="stage">
+    <div id="hud" class="hud">正在测量实时延迟与帧率...</div>
     <canvas id="cv" tabindex="0"></canvas>
   </div>
 
@@ -127,11 +131,12 @@ localStorage.setItem(LS_DEVID, devId);
 
 let curHost=null, sessionTok="", ws=null, termWs=null;
 let useH264 = !!(window.VideoDecoder && window.isSecureContext);
-let audioOn=false, privOn=false, hideCur=false, paused=false, monId=0;
+let audioOn=false, privOn=false, hideCur=false, showHud=true, paused=false, monId=0;
 let curDir="", parDir="";
 let rcx=-1, rcy=-1;
-let decoder=null, decConfigured=false, frameTs=0;
+let decoder=null, decConfigured=false, frameTs=0, lastSeq=0;
 let audioCtx=null, nextAudioTime=0;
+let stMode="--", stCap=0, stEnc=0, stDec=0, stKB=0, stRtt=0, stFrames=0, stBytes=0, decMap=new Map();
 
 const cv=document.getElementById("cv"), ctx=cv.getContext("2d");
 const offCv=document.createElement("canvas"), offCtx=offCv.getContext("2d");
@@ -190,7 +195,7 @@ async function connectHost(h){
 function enterWork(){
   document.getElementById("home-view").classList.add("hidden");
   document.getElementById("work-view").classList.remove("hidden");
-  document.getElementById("b-codec").textContent=useH264?"🎬H.264":"🖼️分块";
+  document.getElementById("b-codec").textContent=useH264?"🎬x264":"🖼️分块";
   openDesktopWS();
 }
 
@@ -203,19 +208,23 @@ function sendWS(o){if(ws&&ws.readyState===1)ws.send(JSON.stringify(o));}
 
 function initH264Decoder(){
   if(decoder){try{decoder.close();}catch(_){} decoder=null; decConfigured=false;}
+  decMap.clear();
   if(!useH264 || !window.VideoDecoder) return;
   decoder = new VideoDecoder({
     output: (frame)=>{
+      const info=decMap.get(frame.timestamp);
+      if(info){decMap.delete(frame.timestamp); stDec=performance.now()-info.t0; lastSeq=info.seq;}
       if(offCv.width!==frame.displayWidth||offCv.height!==frame.displayHeight){
         offCv.width=frame.displayWidth; offCv.height=frame.displayHeight;
         cv.width=frame.displayWidth; cv.height=frame.displayHeight;
       }
       offCtx.drawImage(frame,0,0);
       frame.close();
+      stFrames++;
       redrawMain();
-      sendWS({type:"ack"});
+      sendWS({type:"ack",seq:lastSeq});
     },
-    error: ()=>{ useH264=false; sendConfig(); }
+    error: ()=>{ useH264=false; document.getElementById("b-codec").textContent="🖼️分块"; sendConfig(); }
   });
 }
 
@@ -255,6 +264,7 @@ function openDesktopWS(){
     if(typeof ev.data==="string"){
       const m=JSON.parse(ev.data);
       if(m.type==="ping") sendWS({type:"pong"});
+      else if(m.type==="pong_rtt"&&m.t) stRtt=Math.max(1,Date.now()-m.t);
       else if(m.type==="monitors"){
         const s=document.getElementById("sel-mon"); s.innerHTML="";
         (m.monitors||[]).forEach(x=>{const o=document.createElement("option");o.value=x.id;o.textContent=x.name;s.appendChild(o);});
@@ -265,25 +275,37 @@ function openDesktopWS(){
     const t=u8[0];
     if(t===3){ rcx=((u8[1]<<8)|u8[2])/65535; rcy=((u8[3]<<8)|u8[4])/65535; redrawMain(); return; }
     if(t===5){ playAudioPcm(u8); return; }
-    if(t===4 && decoder){
-      const isKey=u8[1]===1, w=(u8[2]<<8)|u8[3], h=(u8[4]<<8)|u8[5];
+    if((t===4||t===6) && decoder){
+      const hdr=t===6?12:6; if(u8.length<=hdr) return;
+      stBytes+=u8.length; stKB=u8.length/1024; stMode="x264零延迟";
+      const isKey=(u8[1]&1)===1, w=(u8[2]<<8)|u8[3], h=(u8[4]<<8)|u8[5];
+      const seq=t===6?((u8[6]<<8)|u8[7]):0;
+      if(t===6){stCap=((u8[8]<<8)|u8[9])/10; stEnc=((u8[10]<<8)|u8[11])/10;}
       if(!decConfigured){
         if(!isKey) return;
-        decoder.configure({codec:"avc1.42E01F",codedWidth:w,codedHeight:h,optimizeForLatency:true});
+        decoder.configure({codec:"avc1.42E033",codedWidth:w,codedHeight:h,optimizeForLatency:true});
         decConfigured=true;
       }
-      decoder.decode(new EncodedVideoChunk({type:isKey?"key":"delta",timestamp:frameTs,data:u8.subarray(6)}));
-      frameTs+=33333;
+      frameTs+=16666;
+      decMap.set(frameTs,{seq,t0:performance.now()});
+      if(decMap.size>64) decMap.clear();
+      decoder.decode(new EncodedVideoChunk({type:isKey?"key":"delta",timestamp:frameTs,data:u8.subarray(hdr)}));
       return;
     }
-    if(t===1||t===2){
-      const w=(u8[1]<<8)|u8[2], h=(u8[3]<<8)|u8[4];
+    if(t===1||t===2||t===7||t===8){
+      const t0=performance.now();
+      const v2=(t===7||t===8), hdr=v2?12:5; if(u8.length<=hdr) return;
+      stBytes+=u8.length; stKB=u8.length/1024; stMode="TurboJPEG分块";
+      const w=v2?((u8[2]<<8)|u8[3]):((u8[1]<<8)|u8[2]);
+      const h=v2?((u8[4]<<8)|u8[5]):((u8[3]<<8)|u8[4]);
+      const seq=v2?((u8[6]<<8)|u8[7]):0;
+      if(v2){stCap=((u8[8]<<8)|u8[9])/10; stEnc=((u8[10]<<8)|u8[11])/10;}
       if(offCv.width!==w||offCv.height!==h){offCv.width=w;offCv.height=h;cv.width=w;cv.height=h;}
-      if(t===1){
-        const bmp=await createImageBitmap(new Blob([u8.subarray(5)],{type:"image/jpeg"}));
+      if(t===1||t===7){
+        const bmp=await createImageBitmap(new Blob([u8.subarray(hdr)],{type:"image/jpeg"}));
         offCtx.drawImage(bmp,0,0); bmp.close();
       }else{
-        const cnt=(u8[5]<<8)|u8[6]; let p=7;
+        const cnt=(u8[hdr]<<8)|u8[hdr+1]; let p=hdr+2;
         for(let i=0;i<cnt&&p+12<=u8.length;i++){
           const x=(u8[p]<<8)|u8[p+1], y=(u8[p+2]<<8)|u8[p+3];
           const ln=(u8[p+8]<<24)|(u8[p+9]<<16)|(u8[p+10]<<8)|u8[p+11]; p+=12;
@@ -294,15 +316,25 @@ function openDesktopWS(){
           p+=ln;
         }
       }
-      redrawMain(); sendWS({type:"ack"});
+      stDec=performance.now()-t0; stFrames++;
+      redrawMain(); sendWS({type:"ack",seq});
     }
   };
   ws.onclose=()=>{document.getElementById("lbl-status").textContent="🔴 已断开";};
 }
 
 function sendConfig(){
-  sendWS({type:"config",monitor_id:monId,scale:0.85,quality:65,fps:28,bitrate_kbps:1800,codec:useH264?"h264":"tiles",paused});
+  sendWS({type:"config",monitor_id:monId,scale:0.90,quality:68,fps:45,bitrate_kbps:3000,codec:useH264?"h264":"tiles",paused});
 }
+
+setInterval(()=>{
+  if(ws&&ws.readyState===1&&!paused) sendWS({type:"ping_rtt",t:Date.now()});
+  if(showHud){
+    const mbps=(stBytes*8/1e6).toFixed(2), res=cv.width>0?(cv.width+"x"+cv.height):"--";
+    document.getElementById("hud").textContent=`${stMode} ${res} | ${stFrames} FPS | RTT ${stRtt}ms\n抓屏 ${stCap.toFixed(1)}ms | 编码 ${stEnc.toFixed(1)}ms | 解码 ${stDec.toFixed(1)}ms | ${stKB.toFixed(1)}KB (${mbps}Mbps)`;
+  }
+  stFrames=0; stBytes=0;
+},1000);
 
 // Mouse & Keyboard on PC Browser
 function norm(e){const r=cv.getBoundingClientRect();return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))};}
@@ -341,7 +373,9 @@ document.getElementById("t-term").onclick=()=>setTab("term");
 document.getElementById("b-cur").onclick=(e)=>{hideCur=!hideCur;cv.classList.toggle("hide-cur",hideCur);e.target.textContent=hideCur?"🖱️单光标":"🖱️双光标";e.target.classList.toggle("on",!hideCur);};
 document.getElementById("b-audio").onclick=(e)=>{audioOn=!audioOn;sendWS({type:"audio",enabled:audioOn});e.target.textContent=audioOn?"🔊音频:开":"🔇音频:关";e.target.classList.toggle("on",audioOn);};
 document.getElementById("b-priv").onclick=(e)=>{privOn=!privOn;sendWS({type:"privacy",enabled:privOn});e.target.textContent=privOn?"🕶️防窥:开":"🕶️防窥:关";e.target.classList.toggle("warn",privOn);};
-document.getElementById("b-codec").onclick=(e)=>{useH264=!useH264;e.target.textContent=useH264?"🎬H.264":"🖼️分块";initH264Decoder();sendConfig();};
+document.getElementById("b-codec").onclick=(e)=>{useH264=!useH264;e.target.textContent=useH264?"🎬x264":"🖼️分块";initH264Decoder();sendConfig();};
+document.getElementById("b-snip").onclick=()=>{sendWS({type:"hotkey",keys:["win","shift","s"]});toast("已触发电脑截屏");};
+document.getElementById("b-hud").onclick=(e)=>{showHud=!showHud;document.getElementById("hud").classList.toggle("hidden",!showHud);e.target.classList.toggle("on",showHud);};
 document.getElementById("sel-mon").onchange=(e)=>{monId=parseInt(e.target.value,10);sendConfig();};
 document.getElementById("sel-pow").onchange=(e)=>{
   const v=e.target.value; e.target.value=""; if(!v) return;
