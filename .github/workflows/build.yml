@@ -1,4 +1,4 @@
-name: Build Fullsun SunLink v3.0
+name: Build Fullsun SunLink v3.2
 
 on:
   push:
@@ -12,8 +12,6 @@ jobs:
   organize-repo:
     name: Organize v1.1-web and v3.0-sunlink Folders
     runs-on: ubuntu-latest
-    outputs:
-      ready: ${{ steps.check.outputs.ready }}
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -21,7 +19,6 @@ jobs:
           ref: main
 
       - name: Unpack repo-tree.zip if present
-        id: check
         run: |
           if [ -f repo-tree.zip ]; then
             rm -rf v1 v2 v1.1-web v2.2-sunlink v3.0-sunlink WinRemote-v1.1.zip
@@ -30,19 +27,13 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
-            git commit -m "Release Fullsun SunLink v3.0 (parallel v1.1-web/ and v3.0-sunlink/)" || true
+            git commit -m "Update Fullsun SunLink v3.2 source tree" || true
             git push origin main
-          fi
-          if [ -d v3.0-sunlink ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
   build-windows-host:
-    name: Build SunLink-Host.exe (Windows H.264 + WASAPI)
+    name: Build SunLink-Host.exe (Static x264 + TurboJPEG + WASAPI)
     needs: [organize-repo]
-    if: needs.organize-repo.outputs.ready == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout latest main
@@ -55,15 +46,40 @@ jobs:
         with:
           go-version: '1.23'
 
-      - name: Embed icon and build SunLink-Host.exe
+      - name: Install static x264 and libjpeg-turbo in MSYS2 MinGW64
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf mingw-w64-x86_64-x264 mingw-w64-x86_64-libjpeg-turbo"
+
+      - name: Embed icon, static-build SunLink-Host.exe, and verify zero external DLLs
         working-directory: v3.0-sunlink/host
         shell: pwsh
         run: |
-          $env:PATH = "C:\msys64\mingw64\bin;" + $env:PATH
+          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
           $env:CGO_ENABLED = "1"
+          $env:CC = "C:\msys64\mingw64\bin\gcc.exe"
+          $env:CXX = "C:\msys64\mingw64\bin\g++.exe"
+          $extraLibs = ((& C:\msys64\mingw64\bin\pkg-config.exe --libs --static x264 libturbojpeg) -join " ").Trim()
+          Write-Host "Static codec flags: $extraLibs"
+          $env:CGO_LDFLAGS = "-static $extraLibs"
+
           go run github.com/tc-hib/go-winres@v0.3.1 simply --icon icon.ico
           go mod tidy
-          go build -trimpath -ldflags="-s -w -H=windowsgui -extldflags '-static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic'" -o SunLink-Host.exe .
+          go build -trimpath -ldflags='-s -w -H=windowsgui -extldflags "-static"' -o SunLink-Host.exe .
+
+          if (!(Test-Path SunLink-Host.exe)) {
+            Write-Error "SunLink-Host.exe was not produced!"
+            exit 1
+          }
+          $dllLines = & C:\msys64\mingw64\bin\objdump.exe -p SunLink-Host.exe | Select-String "DLL Name:"
+          $dlls = $dllLines | ForEach-Object { ($_ -split "DLL Name:\s*")[1].Trim() }
+          Write-Host "Verified DLL Import Table: $($dlls -join ', ')"
+          foreach ($d in $dlls) {
+            if ($d -match "stdc\+\+|libgcc|winpthread|x264|jpeg|turbojpeg") {
+              Write-Error "FATAL: Unexpected external runtime DLL dependency found: $d"
+              exit 1
+            }
+          }
 
       - name: Upload SunLink-Host.exe
         uses: actions/upload-artifact@v4
@@ -72,9 +88,8 @@ jobs:
           path: v3.0-sunlink/host/SunLink-Host.exe
 
   build-android-app:
-    name: Build SunLink.apk (Android MediaCodec H.264)
+    name: Build SunLink.apk (Android Zero-Reorder MediaCodec)
     needs: [organize-repo]
-    if: needs.organize-repo.outputs.ready == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout latest main
@@ -106,7 +121,7 @@ jobs:
           path: v3.0-sunlink/android/SunLink.apk
 
   publish-release:
-    name: Publish Fullsun SunLink v3.0.0 Release
+    name: Publish Fullsun SunLink v3.2.0 Release
     needs: [build-windows-host, build-android-app]
     runs-on: ubuntu-latest
     steps:
@@ -120,15 +135,16 @@ jobs:
         with:
           name: SunLink-Android-APK
 
-      - name: Create or Update v3.0.0 Release
+      - name: Create or Update v3.2.0 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.0.0
-          name: Fullsun SunLink v3.0 (H.264 视频流 · 远程音频 · 防窥黑屏 · 电脑控电脑)
+          tag_name: v3.2.0
+          make_latest: true
+          name: Fullsun SunLink v3.2 (晴连 · x264 零延迟 60帧 · 实时性能诊断 · 安全同步熄屏)
           body: |
-            ## ☀️ Fullsun SunLink (晴连) v3.0 安装包下载
-            - **Windows 电脑端**：下载 `SunLink-Host.exe` 双击运行（Media Foundation H.264 编码 + WASAPI 按需音频 + WDA 防窥黑屏 + 内置电脑控电脑控制台，空闲内存仅 ~12~18 MB）。
-            - **安卓手机 / 平板端**：下载 `SunLink.apk` 安装即可（MediaCodec H.264 硬件解码 + AudioTrack 远程音频 + 同步熄屏与唤醒 + 电源快捷指令）。
+            ## ☀️ Fullsun SunLink (晴连) v3.2 零延迟旗舰版下载
+            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 双击运行（静态内嵌 `libx264 zerolatency` + `SIMD libturbojpeg` + `WASAPI` 音频，**零外部 DLL 依赖**，待机内存约 12~16 MB，启动自动请求管理员权限以保证截屏与系统窗口无卡顿）。
+            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（支持骁龙/天玑 `csd-0` 零重排硬解、最高 **60 FPS**、左上角 **`📊诊断` 实时耗时与帧率面板**、顶栏一键 **`✂️截屏`** 与外接键盘 `PrtSc / Ctrl+Alt+A / Win+Shift+S / Esc`、以及**安全同步熄屏防物理触碰自动锁屏**）。
           files: |
             SunLink-Host.exe
             SunLink.apk
