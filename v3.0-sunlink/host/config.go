@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -14,7 +15,7 @@ import (
 
 const (
 	DefaultPort = 8765
-	AppVersion  = "3.2.0"
+	AppVersion  = "3.3.0"
 	AutoRunKey  = `Software\Microsoft\Windows\CurrentVersion\Run`
 	AutoRunName = "FullsunSunLinkHost"
 )
@@ -174,6 +175,33 @@ var (
 func isRunningAsAdmin() bool {
 	r, _, _ := procIsUserAdmin.Call()
 	return r != 0
+}
+
+func ensureFirewallRule() {
+	if !isRunningAsAdmin() {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return
+	}
+	// Idempotent: remove old rule if path changed, then allow inbound UDP/TCP for SunLink P2P across Public/Campus/Private profiles
+	delCmd := exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name=Fullsun SunLink P2P")
+	delCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = delCmd.Run()
+
+	for _, proto := range []string{"UDP", "TCP"} {
+		addCmd := exec.Command(
+			"netsh", "advfirewall", "firewall", "add", "rule",
+			"name=Fullsun SunLink P2P",
+			"dir=in", "action=allow",
+			"program="+exe,
+			"protocol="+proto,
+			"profile=any", "enable=yes",
+		)
+		addCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		_ = addCmd.Run()
+	}
 }
 
 func relaunchAsAdmin() bool {

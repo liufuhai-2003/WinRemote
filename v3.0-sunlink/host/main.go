@@ -36,6 +36,7 @@ func main() {
 			os.Exit(0)
 		}
 	}
+	go ensureFirewallRule()
 
 	settings := loadSettings()
 	port := settings.Port

@@ -152,7 +152,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"version":          AppVersion,
 		"protocol_version": 3,
 		"is_admin":         isRunningAsAdmin(),
-		"capabilities":     []string{"h264", "desktop_tiles", "audio", "privacy_screen", "power", "files", "terminal", "clipboard", "trust_auth"},
+		"capabilities":     []string{"h264", "desktop_tiles", "udp_p2p", "audio", "privacy_screen", "power", "files", "terminal", "clipboard", "trust_auth"},
 	})
 }
 
@@ -415,12 +415,42 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 	forceFull := true
 	audioEnabled := false
 
-	// Smart 3-frame in-flight window: 0 stall on LAN (60 FPS), 0 TCP bufferbloat on SakuraFrp!
+	// Smart in-flight window + Direct UDP P2P transport (with instant seamless WebSocket fallback)
 	var sentSeq uint32
 	var ackedSeq uint32
 	var hasClientAck uint32
 	ackSignal := make(chan struct{}, 1)
 	stopCh := make(chan struct{})
+
+	var p2pMu sync.RWMutex
+	var p2pSess *P2PSession
+	var lastPliUnix int64
+
+	defer func() {
+		p2pMu.Lock()
+		ps := p2pSess
+		p2pSess = nil
+		p2pMu.Unlock()
+		if ps != nil {
+			ps.Close()
+		}
+	}()
+
+	getP2P := func() *P2PSession {
+		p2pMu.RLock()
+		ps := p2pSess
+		p2pMu.RUnlock()
+		return ps
+	}
+
+	sendMediaBin := func(b []byte) error {
+		if ps := getP2P(); ps != nil && ps.IsActive() {
+			if err := ps.SendFrame(b); err == nil {
+				return nil
+			}
+		}
+		return safeWriteBin(b)
+	}
 
 	// Fast 60Hz cursor stream goroutine (5-byte packets, zero video overhead!)
 	go func() {
@@ -439,7 +469,7 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				if cpkt := CaptureCursorPacket(mID, &lastCX, &lastCY); cpkt != nil {
-					if err := safeWriteBin(cpkt); err != nil {
+					if err := sendMediaBin(cpkt); err != nil {
 						return
 					}
 				}
@@ -481,7 +511,7 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 					audioCap = ac
 				}
 				if pkt := audioCap.ReadPacket(); pkt != nil {
-					if err := safeWriteBin(pkt); err != nil {
+					if err := sendMediaBin(pkt); err != nil {
 						return
 					}
 				}
@@ -499,6 +529,8 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		var lastFrameHash uint32
 		hasLastFrame := false
 		lastCodec := ""
+		wasUdpActive := false
+		lastModeSent := ""
 
 		for {
 			select {
@@ -507,10 +539,29 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			default:
 			}
 
+			ps := getP2P()
+			udpActive := ps != nil && ps.IsActive()
+			curMode := "WS"
+			if udpActive {
+				curMode = ps.ActiveMode()
+			}
+
 			cfgMu.Lock()
 			mID, sc, q, f, br, cod, p, ff := monitorID, scale, quality, fps, bitrateKbps, codec, paused, forceFull
 			forceFull = false
 			cfgMu.Unlock()
+
+			if udpActive != wasUdpActive || curMode != lastModeSent {
+				wasUdpActive = udpActive
+				lastModeSent = curMode
+				ff = true
+				hasLastFrame = false
+				_ = safeWriteJSON(map[string]any{
+					"type":   "p2p_status",
+					"active": udpActive,
+					"mode":   curMode,
+				})
+			}
 
 			if cod != lastCodec {
 				ff = true
@@ -529,14 +580,19 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			// Wait BEFORE capture if >=3 frames are already in flight on TCP so we always capture the freshest screen!
+			// Over TCP WebSocket, cap in-flight queue to 4 frames to prevent TCP bufferbloat;
+			// over Direct UDP P2P, there is ZERO TCP head-of-line blocking (allow 8 in-flight)!
+			maxWin := uint16(4)
+			if udpActive {
+				maxWin = 8
+			}
 			if atomic.LoadUint32(&hasClientAck) != 0 {
 				curSent := uint16(atomic.LoadUint32(&sentSeq))
 				curAck := uint16(atomic.LoadUint32(&ackedSeq))
-				if uint16(curSent-curAck) >= 3 {
+				if uint16(curSent-curAck) >= maxWin {
 					select {
 					case <-ackSignal:
-					case <-time.After(90 * time.Millisecond):
+					case <-time.After(65 * time.Millisecond):
 						atomic.StoreUint32(&ackedSeq, uint32(curSent))
 					case <-stopCh:
 						return
@@ -603,10 +659,15 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			} else {
 				lastFrameHash = frameHash
 				hasLastFrame = true
-				if err := safeWriteBin(pkt); err != nil {
+				if err := sendMediaBin(pkt); err != nil {
 					return
 				}
-				lastPing = time.Now()
+				if time.Since(lastPing) >= 5*time.Second {
+					lastPing = time.Now()
+					if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+						return
+					}
+				}
 			}
 
 			if f < 1 {
@@ -652,6 +713,69 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			if ts, ok := msg["t"].(float64); ok {
 				_ = safeWriteJSON(map[string]any{"type": "pong_rtt", "t": ts})
 			}
+		case "p2p_offer":
+			var clientCands []P2PCandidate
+			if rawArr, ok := msg["candidates"].([]any); ok {
+				for _, item := range rawArr {
+					if m, ok := item.(map[string]any); ok {
+						addr, _ := m["addr"].(string)
+						kind, _ := m["kind"].(string)
+						if addr != "" {
+							clientCands = append(clientCands, P2PCandidate{Addr: addr, Kind: kind})
+						}
+					}
+				}
+			}
+			go func(cands []P2PCandidate) {
+				onAck := func(seq uint16) {
+					atomic.StoreUint32(&hasClientAck, 1)
+					atomic.StoreUint32(&ackedSeq, uint32(seq))
+					select {
+					case ackSignal <- struct{}{}:
+					default:
+					}
+				}
+				onPLI := func() {
+					nowMs := time.Now().UnixMilli()
+					prev := atomic.LoadInt64(&lastPliUnix)
+					if nowMs-prev >= 220 && atomic.CompareAndSwapInt64(&lastPliUnix, prev, nowMs) {
+						cfgMu.Lock()
+						forceFull = true
+						cfgMu.Unlock()
+					}
+				}
+				onMove := func(nx, ny float64) {
+					NotifyRemoteInput()
+					cfgMu.Lock()
+					mID := monitorID
+					cfgMu.Unlock()
+					MoveMouseAbs(nx, ny, mID)
+				}
+
+				ps, err := NewP2PSession(onAck, onPLI, onMove)
+				if err != nil {
+					return
+				}
+				select {
+				case <-stopCh:
+					ps.Close()
+					return
+				default:
+				}
+				p2pMu.Lock()
+				old := p2pSess
+				p2pSess = ps
+				p2pMu.Unlock()
+				if old != nil {
+					old.Close()
+				}
+				_ = safeWriteJSON(map[string]any{
+					"type":       "p2p_answer",
+					"token":      ps.TokenHex(),
+					"candidates": ps.Candidates(),
+				})
+				ps.StartPunch(cands)
+			}(clientCands)
 		case "pong":
 		case "config":
 			cfgMu.Lock()

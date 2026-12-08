@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -126,12 +127,21 @@ func MoveMouseRel(dx, dy int) {
 	})})
 }
 
+var (
+	inputStateMu  sync.Mutex
+	heldMouseBtns = map[string]bool{}
+	heldKeyVKs    = map[uint16]bool{}
+)
+
 func MouseButton(button, action string) {
 	var downFlag, upFlag uint32
+	btnKey := "left"
 	switch button {
 	case "right":
+		btnKey = "right"
 		downFlag, upFlag = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
 	case "middle":
+		btnKey = "middle"
 		downFlag, upFlag = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
 	default:
 		downFlag, upFlag = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
@@ -139,14 +149,26 @@ func MouseButton(button, action string) {
 
 	switch action {
 	case "down":
+		inputStateMu.Lock()
+		heldMouseBtns[btnKey] = true
+		inputStateMu.Unlock()
 		sendInputs([]winInput{makeMouseInput(mouseInput{dwFlags: downFlag})})
 	case "up":
+		inputStateMu.Lock()
+		delete(heldMouseBtns, btnKey)
+		inputStateMu.Unlock()
 		sendInputs([]winInput{makeMouseInput(mouseInput{dwFlags: upFlag})})
 	case "dblclick":
+		inputStateMu.Lock()
+		delete(heldMouseBtns, btnKey)
+		inputStateMu.Unlock()
 		sendInputs([]winInput{makeMouseInput(mouseInput{dwFlags: downFlag}), makeMouseInput(mouseInput{dwFlags: upFlag})})
 		time.Sleep(45 * time.Millisecond)
 		sendInputs([]winInput{makeMouseInput(mouseInput{dwFlags: downFlag}), makeMouseInput(mouseInput{dwFlags: upFlag})})
 	default:
+		inputStateMu.Lock()
+		delete(heldMouseBtns, btnKey)
+		inputStateMu.Unlock()
 		sendInputs([]winInput{makeMouseInput(mouseInput{dwFlags: downFlag}), makeMouseInput(mouseInput{dwFlags: upFlag})})
 	}
 }
@@ -300,10 +322,19 @@ func SendKey(key, action string) {
 	}
 	switch action {
 	case "down":
+		inputStateMu.Lock()
+		heldKeyVKs[vk] = true
+		inputStateMu.Unlock()
 		sendInputs([]winInput{vkInput(vk, false)})
 	case "up":
+		inputStateMu.Lock()
+		delete(heldKeyVKs, vk)
+		inputStateMu.Unlock()
 		sendInputs([]winInput{vkInput(vk, true)})
 	default:
+		inputStateMu.Lock()
+		delete(heldKeyVKs, vk)
+		inputStateMu.Unlock()
 		sendInputs([]winInput{vkInput(vk, false)})
 		time.Sleep(20 * time.Millisecond)
 		sendInputs([]winInput{vkInput(vk, true)})
@@ -358,18 +389,31 @@ func SendHotkey(keys []string) {
 	}
 }
 
+// ReleaseAllInputs ONLY releases keys and mouse buttons that were actually pressed down and not yet released!
+// Never sends unsolicited MOUSEEVENTF_RIGHTUP (which would pop up a phantom Windows right-click menu!).
 func ReleaseAllInputs() {
-	vks := []uint16{0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C}
-	list := make([]winInput, 0, len(vks)+3)
-	for _, vk := range vks {
+	inputStateMu.Lock()
+	var list []winInput
+	for vk := range heldKeyVKs {
 		list = append(list, vkInput(vk, true))
 	}
-	list = append(list,
-		makeMouseInput(mouseInput{dwFlags: MOUSEEVENTF_LEFTUP}),
-		makeMouseInput(mouseInput{dwFlags: MOUSEEVENTF_RIGHTUP}),
-		makeMouseInput(mouseInput{dwFlags: MOUSEEVENTF_MIDDLEUP}),
-	)
-	sendInputs(list)
+	heldKeyVKs = map[uint16]bool{}
+
+	if heldMouseBtns["left"] {
+		list = append(list, makeMouseInput(mouseInput{dwFlags: MOUSEEVENTF_LEFTUP}))
+	}
+	if heldMouseBtns["right"] {
+		list = append(list, makeMouseInput(mouseInput{dwFlags: MOUSEEVENTF_RIGHTUP}))
+	}
+	if heldMouseBtns["middle"] {
+		list = append(list, makeMouseInput(mouseInput{dwFlags: MOUSEEVENTF_MIDDLEUP}))
+	}
+	heldMouseBtns = map[string]bool{}
+	inputStateMu.Unlock()
+
+	if len(list) > 0 {
+		sendInputs(list)
+	}
 }
 
 func SendUnicodeText(text string) {

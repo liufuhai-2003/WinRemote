@@ -160,13 +160,15 @@ int sl_x264_encode_bgra_internal(
         param.i_keyint_min = fps;
         param.i_log_level = X264_LOG_NONE;
 
-        // Sharp desktop text with single-frame VBV cap to prevent network spikes
+        // Sharp desktop text with tight per-frame VBV cap so WAN/Frp tunnels never suffer burst stalls
         param.rc.i_rc_method = X264_RC_CRF;
-        param.rc.f_rf_constant = 24.0f;
-        param.rc.f_rf_constant_max = 33.0f;
+        param.rc.f_rf_constant = (kbps <= 1800) ? 26.0f : 23.5f;
+        param.rc.f_rf_constant_max = 35.0f;
         param.rc.i_vbv_max_bitrate = kbps;
-        param.rc.i_vbv_buffer_size = kbps / 2;
-        if (param.rc.i_vbv_buffer_size < 200) param.rc.i_vbv_buffer_size = 200;
+        int vbv_buf = (kbps * 3) / fps; // ~3-frame tight burst cap (smooths IDR without blurring text)
+        if (vbv_buf < 120) vbv_buf = 120;
+        if (vbv_buf > kbps / 2) vbv_buf = kbps / 2;
+        param.rc.i_vbv_buffer_size = vbv_buf;
 
         x264_param_apply_profile(&param, "baseline");
 

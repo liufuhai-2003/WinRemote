@@ -103,15 +103,17 @@ class RemoteActivity : AppCompatActivity() {
     private lateinit var termInput: EditText
     private var termWs: WebSocket? = null
 
-    // Desktop WS & Live Telemetry State
+    // Desktop WS, UDP P2P & Live Telemetry State
     private var desktopWs: WebSocket? = null
+    private var p2pClient: UdpP2pClient? = null
     @Volatile private var wsConnected = false
+    @Volatile private var wsConnecting = false
     @Volatile private var lastRxAtMs = 0L
     private var monitorId = 0
     private var scale = 0.85
     private var quality = 68
     private var fps = 45
-    private var bitrateKbps = 2800
+    private var bitrateKbps = 2500
     private var useH264 = true
     private var audioEnabled = false
     private var privacyEnabled = false
@@ -121,6 +123,7 @@ class RemoteActivity : AppCompatActivity() {
     private var monitors = mutableListOf<Pair<Int, String>>()
 
     private lateinit var hudLabel: TextView
+    @Volatile private var statTransport = "WS/Frp"
     @Volatile private var statMode = "x264零延迟"
     @Volatile private var statCapMs = 0f
     @Volatile private var statEncMs = 0f
@@ -133,7 +136,7 @@ class RemoteActivity : AppCompatActivity() {
     private var lastHudTickMs = System.currentTimeMillis()
 
     private val ui = Handler(Looper.getMainLooper())
-    private var reconnectDelayMs = 500L
+    private var reconnectDelayMs = 600L
     private var destroyed = false
     private val reconnectRunnable = Runnable { connectDesktopWS() }
 
@@ -141,8 +144,18 @@ class RemoteActivity : AppCompatActivity() {
         override fun run() {
             if (destroyed) return
             val now = System.currentTimeMillis()
-            if (wsConnected && !desktopPaused) {
-                sendDesktopJson(JSONObject().put("type", "ping_rtt").put("t", now))
+            val p2p = p2pClient
+            val udpLive = p2p != null && p2p.isActive()
+            if (udpLive) {
+                statTransport = p2p!!.activeLabel()
+            } else if (wsConnected) {
+                statTransport = "WS/Frp"
+                if (!desktopPaused) {
+                    sendDesktopJson(JSONObject().put("type", "ping_rtt").put("t", now))
+                }
+            }
+            if (wsConnected) {
+                statusLabel.text = if (udpLive) "🟢 $hostName [${statTransport}]" else "🟢 $hostName"
             }
             if (showHud && ::hudLabel.isInitialized && hudLabel.visibility == View.VISIBLE) {
                 val dtSec = ((now - lastHudTickMs).coerceAtLeast(100L)) / 1000f
@@ -154,8 +167,8 @@ class RemoteActivity : AppCompatActivity() {
                 val res = if (videoW > 0 && videoH > 0) "${videoW}x${videoH}" else "--"
                 val qInfo = if (useH264) "(滞${statInCodec}帧)" else ""
                 hudLabel.text = String.format(
-                    "%s %s | %d FPS | RTT %dms\n抓屏 %.1fms | 编码 %.1fms | 解码 %.1fms%s | %.1fKB (%.2fMbps)",
-                    statMode, res, realFps, statRttMs,
+                    "[%s] %s %s | %d FPS | RTT %dms\n抓屏 %.1fms | 编码 %.1fms | 解码 %.1fms%s | %.1fKB (%.2fMbps)",
+                    statTransport, statMode, res, realFps, statRttMs,
                     statCapMs, statEncMs, statDecMs, qInfo, statFrameKB, mbps
                 )
             } else {
@@ -183,25 +196,27 @@ class RemoteActivity : AppCompatActivity() {
             statDecMs = decMs
             statInCodec = inCodec
             renderedCounter.incrementAndGet()
-            sendDesktopJson(JSONObject().put("type", "ack").put("seq", seq))
+            sendFrameAck(seq)
         }
 
         buildUI()
         focusImeProxy()
-        connectDesktopWS()
+        // Note: onResume() runs right after onCreate() and starts connectDesktopWS() once cleanly!
         ui.postDelayed(hudTicker, 800L)
     }
 
     override fun onResume() {
         super.onResume()
-        ui.removeCallbacks(reconnectRunnable)
-        reconnectDelayMs = 300L
-        val stale = !wsConnected || desktopWs == null || (System.currentTimeMillis() - lastRxAtMs > 10_000L)
-        if (stale) {
-            connectDesktopWS()
-        } else {
-            sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display"))
-            sendDesktopConfig()
+        if (!wsConnecting) {
+            val stale = !wsConnected || desktopWs == null || (System.currentTimeMillis() - lastRxAtMs > 12_000L)
+            if (stale) {
+                ui.removeCallbacks(reconnectRunnable)
+                reconnectDelayMs = 600L
+                connectDesktopWS()
+            } else {
+                sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display"))
+                sendDesktopConfig()
+            }
         }
         focusImeProxy()
     }
@@ -488,7 +503,9 @@ class RemoteActivity : AppCompatActivity() {
             )
             inputListener = object : DesktopView.InputListener {
                 override fun onMoveAbs(nx: Float, ny: Float) {
-                    sendDesktopJson(JSONObject().put("type", "move_abs").put("x", nx).put("y", ny))
+                    if (p2pClient?.sendMoveAbs(nx, ny) != true) {
+                        sendDesktopJson(JSONObject().put("type", "move_abs").put("x", nx).put("y", ny))
+                    }
                 }
                 override fun onMoveRel(dx: Int, dy: Int) {
                     sendDesktopJson(JSONObject().put("type", "move_rel").put("dx", dx).put("dy", dy))
@@ -507,7 +524,7 @@ class RemoteActivity : AppCompatActivity() {
                     statDecMs = decMs
                     statInCodec = 0
                     renderedCounter.incrementAndGet()
-                    sendDesktopJson(JSONObject().put("type", "ack").put("seq", seq))
+                    sendFrameAck(seq)
                 }
                 override fun onCanvasInteracted() {
                     if (kbdBar.visibility != View.VISIBLE) {
@@ -849,82 +866,121 @@ class RemoteActivity : AppCompatActivity() {
     private fun wsBase(): String = baseUrl.replaceFirst("^http://".toRegex(), "ws://")
         .replaceFirst("^https://".toRegex(), "wss://")
 
+    private fun sendFrameAck(seq: Int) {
+        if (p2pClient?.sendAck(seq) != true) {
+            sendDesktopJson(JSONObject().put("type", "ack").put("seq", seq))
+        }
+    }
+
+    private fun handleIncomingMediaPacket(arr: ByteArray) {
+        if (arr.isEmpty()) return
+        val ftype = arr[0].toInt() and 0xFF
+        when (ftype) {
+            0x04, 0x06 -> {
+                val hdrLen = if (ftype == 0x06) 12 else 6
+                if (arr.size > hdrLen) {
+                    rxBytesCounter.addAndGet(arr.size.toLong())
+                    statFrameKB = arr.size / 1024f
+                    statMode = "x264零延迟"
+                    val w = ((arr[2].toInt() and 0xFF) shl 8) or (arr[3].toInt() and 0xFF)
+                    val h = ((arr[4].toInt() and 0xFF) shl 8) or (arr[5].toInt() and 0xFF)
+                    if (ftype == 0x06) {
+                        val capT = ((arr[8].toInt() and 0xFF) shl 8) or (arr[9].toInt() and 0xFF)
+                        val encT = ((arr[10].toInt() and 0xFF) shl 8) or (arr[11].toInt() and 0xFF)
+                        statCapMs = capT / 10f
+                        statEncMs = encT / 10f
+                    }
+                    if (w != videoW || h != videoH || !desktopView.h264OverlayMode) {
+                        videoW = w
+                        videoH = h
+                        ui.post {
+                            desktopView.h264OverlayMode = true
+                            desktopView.updateVideoDimensions(w, h)
+                            applyTextureAspectFit()
+                        }
+                    }
+                    if (!h264Decoder.decodePacket(arr)) {
+                        useH264 = false
+                        ui.post { desktopView.h264OverlayMode = false }
+                        sendDesktopConfig()
+                    }
+                }
+            }
+            0x05 -> {
+                if (audioEnabled) audioPlayer.playPacket(arr)
+            }
+            0x01, 0x02, 0x07, 0x08 -> {
+                rxBytesCounter.addAndGet(arr.size.toLong())
+                statFrameKB = arr.size / 1024f
+                statMode = "TurboJPEG分块"
+                if (arr.size >= 12 && (ftype == 0x07 || ftype == 0x08)) {
+                    videoW = ((arr[2].toInt() and 0xFF) shl 8) or (arr[3].toInt() and 0xFF)
+                    videoH = ((arr[4].toInt() and 0xFF) shl 8) or (arr[5].toInt() and 0xFF)
+                    val capT = ((arr[8].toInt() and 0xFF) shl 8) or (arr[9].toInt() and 0xFF)
+                    val encT = ((arr[10].toInt() and 0xFF) shl 8) or (arr[11].toInt() and 0xFF)
+                    statCapMs = capT / 10f
+                    statEncMs = encT / 10f
+                }
+                if (desktopView.h264OverlayMode) {
+                    ui.post { desktopView.h264OverlayMode = false }
+                }
+                desktopView.applyBinaryPacket(arr)
+            }
+            else -> desktopView.applyBinaryPacket(arr)
+        }
+    }
+
     private fun connectDesktopWS() {
         if (destroyed) return
-        desktopWs?.cancel()
+        ui.removeCallbacks(reconnectRunnable)
+        val oldWs = desktopWs
+        desktopWs = null
+        wsConnected = false
+        wsConnecting = true
+        p2pClient?.close()
+        p2pClient = null
+        oldWs?.cancel()
+
         val url = "${wsBase()}/ws/desktop?token=${URLEncoder.encode(sessionToken, "UTF-8")}"
         val req = Request.Builder().url(url).build()
         desktopWs = HostStore.httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (webSocket !== desktopWs) return
+                wsConnecting = false
                 wsConnected = true
                 lastRxAtMs = System.currentTimeMillis()
-                reconnectDelayMs = 400L
+                reconnectDelayMs = 600L
                 ui.post { statusLabel.text = "🟢 $hostName" }
                 sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display"))
                 sendDesktopConfig()
-            }
 
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                lastRxAtMs = System.currentTimeMillis()
-                val arr = bytes.toByteArray()
-                if (arr.isEmpty()) return
-                val ftype = arr[0].toInt() and 0xFF
-                when (ftype) {
-                    0x04, 0x06 -> {
-                        val hdrLen = if (ftype == 0x06) 12 else 6
-                        if (arr.size > hdrLen) {
-                            rxBytesCounter.addAndGet(arr.size.toLong())
-                            statFrameKB = arr.size / 1024f
-                            statMode = "x264零延迟"
-                            val w = ((arr[2].toInt() and 0xFF) shl 8) or (arr[3].toInt() and 0xFF)
-                            val h = ((arr[4].toInt() and 0xFF) shl 8) or (arr[5].toInt() and 0xFF)
-                            if (ftype == 0x06) {
-                                val capT = ((arr[8].toInt() and 0xFF) shl 8) or (arr[9].toInt() and 0xFF)
-                                val encT = ((arr[10].toInt() and 0xFF) shl 8) or (arr[11].toInt() and 0xFF)
-                                statCapMs = capT / 10f
-                                statEncMs = encT / 10f
-                            }
-                            if (w != videoW || h != videoH || !desktopView.h264OverlayMode) {
-                                videoW = w
-                                videoH = h
-                                ui.post {
-                                    desktopView.h264OverlayMode = true
-                                    desktopView.updateVideoDimensions(w, h)
-                                    applyTextureAspectFit()
-                                }
-                            }
-                            if (!h264Decoder.decodePacket(arr)) {
-                                useH264 = false
-                                ui.post { desktopView.h264OverlayMode = false }
-                                sendDesktopConfig()
-                            }
-                        }
+                // Launch built-in STUN + IPv6 + LAN UDP P2P hole-punching in background
+                val p2p = UdpP2pClient(
+                    onFrame = { frameBytes ->
+                        lastRxAtMs = System.currentTimeMillis()
+                        handleIncomingMediaPacket(frameBytes)
+                    },
+                    onRttUpdate = { rtt, mode ->
+                        statRttMs = rtt
+                        statTransport = mode
                     }
-                    0x05 -> {
-                        if (audioEnabled) audioPlayer.playPacket(arr)
+                )
+                p2pClient = p2p
+                p2p.startAndGather { cands ->
+                    if (!destroyed && webSocket === desktopWs && cands.length() > 0) {
+                        sendDesktopJson(JSONObject().put("type", "p2p_offer").put("candidates", cands))
                     }
-                    0x01, 0x02, 0x07, 0x08 -> {
-                        rxBytesCounter.addAndGet(arr.size.toLong())
-                        statFrameKB = arr.size / 1024f
-                        statMode = "TurboJPEG分块"
-                        if (arr.size >= 12 && (ftype == 0x07 || ftype == 0x08)) {
-                            videoW = ((arr[2].toInt() and 0xFF) shl 8) or (arr[3].toInt() and 0xFF)
-                            videoH = ((arr[4].toInt() and 0xFF) shl 8) or (arr[5].toInt() and 0xFF)
-                            val capT = ((arr[8].toInt() and 0xFF) shl 8) or (arr[9].toInt() and 0xFF)
-                            val encT = ((arr[10].toInt() and 0xFF) shl 8) or (arr[11].toInt() and 0xFF)
-                            statCapMs = capT / 10f
-                            statEncMs = encT / 10f
-                        }
-                        if (desktopView.h264OverlayMode) {
-                            ui.post { desktopView.h264OverlayMode = false }
-                        }
-                        desktopView.applyBinaryPacket(arr)
-                    }
-                    else -> desktopView.applyBinaryPacket(arr)
                 }
             }
 
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (webSocket !== desktopWs) return
+                lastRxAtMs = System.currentTimeMillis()
+                handleIncomingMediaPacket(bytes.toByteArray())
+            }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (webSocket !== desktopWs) return
                 lastRxAtMs = System.currentTimeMillis()
                 try {
                     val o = JSONObject(text)
@@ -932,9 +988,18 @@ class RemoteActivity : AppCompatActivity() {
                         "ping" -> sendDesktopJson(JSONObject().put("type", "pong"))
                         "pong_rtt" -> {
                             val sent = o.optLong("t", 0L)
-                            if (sent > 0L) {
+                            if (sent > 0L && p2pClient?.isActive() != true) {
                                 statRttMs = (System.currentTimeMillis() - sent).coerceAtLeast(1L)
                             }
+                        }
+                        "p2p_answer" -> {
+                            val tok = o.optString("token", "")
+                            val cands = o.optJSONArray("candidates") ?: JSONArray()
+                            p2pClient?.onAnswer(tok, cands)
+                        }
+                        "p2p_status" -> {
+                            val act = o.optBoolean("active", false)
+                            statTransport = if (act) o.optString("mode", "P2P-UDP") else "WS/Frp"
                         }
                         "monitors" -> {
                             val arr = o.optJSONArray("monitors") ?: return
@@ -950,12 +1015,22 @@ class RemoteActivity : AppCompatActivity() {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (webSocket === desktopWs) wsConnected = false
+                // CRITICAL: ignore callbacks from superseded old sockets so they NEVER kill the active connection!
+                if (webSocket !== desktopWs) return
+                wsConnecting = false
+                wsConnected = false
+                p2pClient?.close()
+                p2pClient = null
                 scheduleReconnect(code)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (webSocket === desktopWs) wsConnected = false
+                // CRITICAL: ignore callbacks from superseded old sockets so they NEVER kill the active connection!
+                if (webSocket !== desktopWs) return
+                wsConnecting = false
+                wsConnected = false
+                p2pClient?.close()
+                p2pClient = null
                 scheduleReconnect(0)
             }
         })
@@ -1359,7 +1434,11 @@ class RemoteActivity : AppCompatActivity() {
         destroyed = true
         ui.removeCallbacks(hudTicker)
         ui.removeCallbacks(reconnectRunnable)
-        desktopWs?.close(1000, "closed")
+        p2pClient?.close()
+        p2pClient = null
+        val ws = desktopWs
+        desktopWs = null
+        ws?.close(1000, "closed")
         termWs?.close(1000, "closed")
         h264Decoder.release()
         videoSurface?.release()

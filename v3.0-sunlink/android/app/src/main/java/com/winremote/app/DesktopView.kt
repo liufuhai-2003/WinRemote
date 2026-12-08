@@ -324,9 +324,11 @@ class DesktopView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val btn = activeMouseButton ?: "left"
+                val btn = activeMouseButton
                 activeMouseButton = null
-                inputListener?.onMouseBtn(btn, "up")
+                if (btn != null) {
+                    inputListener?.onMouseBtn(btn, "up")
+                }
                 return true
             }
         }
@@ -382,11 +384,16 @@ class DesktopView(context: Context) : View(context) {
                         }
                     }
                 } else if (event.pointerCount == 2) {
+                    val cx = (event.getX(0) + event.getX(1)) / 2f
                     val cy = (event.getY(0) + event.getY(1)) / 2f
+                    val dx = cx - lastX
                     val dy = cy - lastY
-                    if (abs(dy) > 6f) {
+                    if (hypot(dx.toDouble(), dy.toDouble()) > 6.0) {
                         twoFingerMoved = true
-                        inputListener?.onWheel((dy * 3.5f).roundToInt())
+                        if (abs(dy) > 4f) {
+                            inputListener?.onWheel((dy * 3.5f).roundToInt())
+                        }
+                        lastX = cx
                         lastY = cy
                     }
                 }
