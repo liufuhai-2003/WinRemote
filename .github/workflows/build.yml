@@ -1,4 +1,4 @@
-name: Build Fullsun SunLink v3.2
+name: Build Fullsun SunLink v3.3
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
-            git commit -m "Update Fullsun SunLink v3.2 source tree" || true
+            git commit -m "Update Fullsun SunLink v3.3 source tree" || true
             git push origin main
           fi
 
@@ -121,7 +121,7 @@ jobs:
           path: v3.0-sunlink/android/SunLink.apk
 
   publish-release:
-    name: Publish Fullsun SunLink v3.2.0 Release
+    name: Publish Fullsun SunLink v3.3.0 Release
     needs: [build-windows-host, build-android-app]
     runs-on: ubuntu-latest
     steps:
@@ -135,16 +135,16 @@ jobs:
         with:
           name: SunLink-Android-APK
 
-      - name: Create or Update v3.2.0 Release
+      - name: Create or Update v3.3.0 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.2.0
+          tag_name: v3.3.0
           make_latest: true
-          name: Fullsun SunLink v3.2 (晴连 · x264 零延迟 60帧 · 实时性能诊断 · 安全同步熄屏)
+          name: Fullsun SunLink v3.3 (晴连 · 内置 UDP P2P 打洞直连 · x264 零延迟 60帧 · 修复重连与右键)
           body: |
-            ## ☀️ Fullsun SunLink (晴连) v3.2 零延迟旗舰版下载
-            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 双击运行（静态内嵌 `libx264 zerolatency` + `SIMD libturbojpeg` + `WASAPI` 音频，**零外部 DLL 依赖**，待机内存约 12~16 MB，启动自动请求管理员权限以保证截屏与系统窗口无卡顿）。
-            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（支持骁龙/天玑 `csd-0` 零重排硬解、最高 **60 FPS**、左上角 **`📊诊断` 实时耗时与帧率面板**、顶栏一键 **`✂️截屏`** 与外接键盘 `PrtSc / Ctrl+Alt+A / Win+Shift+S / Esc`、以及**安全同步熄屏防物理触碰自动锁屏**）。
+            ## ☀️ Fullsun SunLink (晴连) v3.3 P2P 零延迟旗舰版下载
+            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 双击运行（内置 **STUN + 公网 IPv6 + 局域网多路径 UDP P2P 打洞直连**、防火墙自动放行、静态内嵌 `libx264 zerolatency` + `SIMD libturbojpeg`，**零外部 DLL 依赖**，待机内存约 12~16 MB；已修复重连循环与误弹右键问题）。
+            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（自动尝试 UDP P2P 公网直连绕开 Frp 限速与 TCP 队头阻塞，校园网封禁 UDP 时自动无感回退 Frp；左上角 `📊诊断` 实时显示当前通道 `[P2P-IPv6]` / `[P2P-STUN]` / `[P2P-LAN]` / `[WS/Frp]`）。
           files: |
             SunLink-Host.exe
             SunLink.apk
