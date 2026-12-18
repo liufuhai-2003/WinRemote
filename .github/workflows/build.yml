@@ -1,4 +1,4 @@
-name: Build Fullsun SunLink v3.6.2
+name: Build Fullsun SunLink v3.6.3
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
-            git commit -m "Update Fullsun SunLink v3.6.2 source tree" || true
+            git commit -m "Update Fullsun SunLink v3.6.3 source tree" || true
             git push origin main
           fi
 
@@ -121,7 +121,7 @@ jobs:
           path: v3.0-sunlink/android/SunLink.apk
 
   publish-release:
-    name: Publish Fullsun SunLink v3.6.2 Release
+    name: Publish Fullsun SunLink v3.6.3 Release
     needs: [build-windows-host, build-android-app]
     runs-on: ubuntu-latest
     steps:
@@ -135,16 +135,16 @@ jobs:
         with:
           name: SunLink-Android-APK
 
-      - name: Create or Update v3.6.2 Release
+      - name: Create or Update v3.6.3 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.6.2
+          tag_name: v3.6.3
           make_latest: true
-          name: Fullsun SunLink v3.6.2 (晴连 · 彻底修复锁屏桌面切换冻帧与指纹一键解锁 · 上传默认直达系统下载目录)
+          name: Fullsun SunLink v3.6.3 (晴连 · 彻底根治 Win+L 断连与锁屏输密码丢字 · 防窥一点即黑 · 设置高亮)
           body: |
-            ## ☀️ Fullsun SunLink (晴连) v3.6.2 下载
-            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 替换运行（修复 Windows 11 锁屏 `Winlogon` / `Default` 桌面切换时抓屏冻帧在时钟壁纸的问题，指纹一键解锁自动点击划开锁屏并输入密码；文件上传默认自动读取 Windows 注册表系统默认下载目录，不硬编码 C 盘；**零外部 DLL 依赖**，待机约 12~16 MB）。
-            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（修复 `SurfaceView` 尺寸微调导致 H.264 解码器重置卡 `0 FPS` 冻帧的 Bug；文件管理默认打开电脑系统下载目录）。
+            ## ☀️ Fullsun SunLink (晴连) v3.6.3 下载
+            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 替换运行（桌面切换自动拉起全新干净 OS 线程热重建抓屏与输入，彻底根治 `Win+L` 断连重连及锁屏打字卡顿丢字；自动输密码等待密码框稳定聚焦并稳速逐字输入防丢数字；防窥黑屏强制置顶重绘，第一次点击即刻生效；**零外部 DLL 依赖**，待机约 12~16 MB）。
+            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（直接退出 App / 按返回键 / 划掉卡片也会自动锁电脑，仅切后台保持常态；「⚙️设置」弹窗高亮标注当前选中的画质预设、开关状态与显示器）。
           files: |
             SunLink-Host.exe
             SunLink.apk
