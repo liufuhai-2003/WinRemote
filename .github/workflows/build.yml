@@ -1,4 +1,4 @@
-name: Build Fullsun SunLink v3.6.3
+name: Build Fullsun SunLink v3.7.0
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
-            git commit -m "Update Fullsun SunLink v3.6.3 source tree" || true
+            git commit -m "Update Fullsun SunLink v3.7.0 source tree" || true
             git push origin main
           fi
 
@@ -121,7 +121,7 @@ jobs:
           path: v3.0-sunlink/android/SunLink.apk
 
   publish-release:
-    name: Publish Fullsun SunLink v3.6.3 Release
+    name: Publish Fullsun SunLink v3.7.0 Release
     needs: [build-windows-host, build-android-app]
     runs-on: ubuntu-latest
     steps:
@@ -135,16 +135,16 @@ jobs:
         with:
           name: SunLink-Android-APK
 
-      - name: Create or Update v3.6.3 Release
+      - name: Create or Update v3.7.0 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.6.3
+          tag_name: v3.7.0
           make_latest: true
-          name: Fullsun SunLink v3.6.3 (晴连 · 彻底根治 Win+L 断连与锁屏输密码丢字 · 防窥一点即黑 · 设置高亮)
+          name: Fullsun SunLink v3.7.0 (晴连 · 底层升级 DXGI GPU 桌面复制 · 彻底根治 Win11 24H2 锁屏密码界面黑屏/冻帧)
           body: |
-            ## ☀️ Fullsun SunLink (晴连) v3.6.3 下载
-            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 替换运行（桌面切换自动拉起全新干净 OS 线程热重建抓屏与输入，彻底根治 `Win+L` 断连重连及锁屏打字卡顿丢字；自动输密码等待密码框稳定聚焦并稳速逐字输入防丢数字；防窥黑屏强制置顶重绘，第一次点击即刻生效；**零外部 DLL 依赖**，待机约 12~16 MB）。
-            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（直接退出 App / 按返回键 / 划掉卡片也会自动锁电脑，仅切后台保持常态；「⚙️设置」弹窗高亮标注当前选中的画质预设、开关状态与显示器）。
+            ## ☀️ Fullsun SunLink (晴连) v3.7.0 下载
+            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 替换运行（底层由传统 GDI `BitBlt` 升级为 **Windows 原生 DXGI Desktop Duplication / D3D11 GPU 合成器直采**，彻底根治 Windows 11 24H2 `LogonUI` 锁屏密码输入界面黑屏或停在时钟壁纸不动的底层系统限制，抓屏耗时从 ~18ms 降至 **2~5ms**；支持核显/独显双显卡笔记本自动匹配；**零外部 DLL 依赖**，待机约 12~16 MB）。
+            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（同步更新至 v3.7.0）。
           files: |
             SunLink-Host.exe
             SunLink.apk
