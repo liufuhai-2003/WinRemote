@@ -1,4 +1,4 @@
-name: Build Fullsun SunLink v3.3
+name: Build Fullsun SunLink v3.4
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
-            git commit -m "Update Fullsun SunLink v3.3 source tree" || true
+            git commit -m "Update Fullsun SunLink v3.4 source tree" || true
             git push origin main
           fi
 
@@ -121,7 +121,7 @@ jobs:
           path: v3.0-sunlink/android/SunLink.apk
 
   publish-release:
-    name: Publish Fullsun SunLink v3.3.0 Release
+    name: Publish Fullsun SunLink v3.4.0 Release
     needs: [build-windows-host, build-android-app]
     runs-on: ubuntu-latest
     steps:
@@ -135,16 +135,16 @@ jobs:
         with:
           name: SunLink-Android-APK
 
-      - name: Create or Update v3.3.0 Release
+      - name: Create or Update v3.4.0 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.3.0
+          tag_name: v3.4.0
           make_latest: true
-          name: Fullsun SunLink v3.3 (晴连 · 内置 UDP P2P 打洞直连 · x264 零延迟 60帧 · 修复重连与右键)
+          name: Fullsun SunLink v3.4 (晴连 · 持久DIB极速抓屏 · SakuraFrp动态码控 · 零花屏 · SurfaceView直通 · 左键精修)
           body: |
-            ## ☀️ Fullsun SunLink (晴连) v3.3 P2P 零延迟旗舰版下载
-            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 双击运行（内置 **STUN + 公网 IPv6 + 局域网多路径 UDP P2P 打洞直连**、防火墙自动放行、静态内嵌 `libx264 zerolatency` + `SIMD libturbojpeg`，**零外部 DLL 依赖**，待机内存约 12~16 MB；已修复重连循环与误弹右键问题）。
-            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（自动尝试 UDP P2P 公网直连绕开 Frp 限速与 TCP 队头阻塞，校园网封禁 UDP 时自动无感回退 Frp；左上角 `📊诊断` 实时显示当前通道 `[P2P-IPv6]` / `[P2P-STUN]` / `[P2P-LAN]` / `[WS/Frp]`）。
+            ## ☀️ Fullsun SunLink (晴连) v3.4 极速流畅版下载
+            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 双击运行（持久化 `CreateDIBSection` 零重复分配极速抓屏 + `x264_encoder_reconfig` 无感动态自适应码率防堵爆 + 智能高延迟/丢包 UDP 熔断，**零外部 DLL 依赖**，待机内存约 12~16 MB）。
+            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（升级硬件零拷贝 **`SurfaceView`** 立减 1 帧 ~16ms 显示延迟、丢包严格等待完整关键帧 **0 马赛克花屏**、彻底修复外接鼠标与 3.2K 高分屏触控的左键不灵敏问题）。
           files: |
             SunLink-Host.exe
             SunLink.apk
