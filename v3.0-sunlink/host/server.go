@@ -240,8 +240,7 @@ func (s *Server) handleFilesDrives(w http.ResponseWriter, r *http.Request) {
 	if s.requireSession(w, r) == nil {
 		return
 	}
-	home, _ := os.UserHomeDir()
-	writeJSON(w, 200, map[string]any{"drives": ListDrives(), "home": home})
+	writeJSON(w, 200, map[string]any{"drives": ListDrives(), "home": GetDefaultDownloadsDir()})
 }
 
 func (s *Server) handleFilesList(w http.ResponseWriter, r *http.Request) {
@@ -277,7 +276,7 @@ func (s *Server) handleFilesUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	dir := r.URL.Query().Get("dir")
 	if dir == "" {
-		dir, _ = os.UserHomeDir()
+		dir = GetDefaultDownloadsDir()
 	}
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -522,8 +521,11 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Zero-latency streaming goroutine (static libx264 zerolatency + SIMD libturbojpeg tiles)
+	// Zero-latency streaming goroutine (pinned to ONE OS thread so WinSta0\Default <-> Winlogon never fails!)
 	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
 		cap := NewScreenCapturer()
 		defer cap.Release()
 		defer ReleaseVideoCodecs()
@@ -612,11 +614,15 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 
 			t0 := time.Now()
 			tCap := nowMicros()
-			bgra, srcW, srcH, frameHash, capErr := cap.CaptureRawBGRA(mID)
+			bgra, srcW, srcH, frameHash, deskSwitched, capErr := cap.CaptureRawBGRA(mID)
 			capTenths := clampTenthsMs(nowMicros() - tCap)
 			if capErr != nil {
 				time.Sleep(80 * time.Millisecond)
 				continue
+			}
+			if deskSwitched {
+				ff = true
+				hasLastFrame = false
 			}
 
 			isPolishFrame := false

@@ -7,7 +7,6 @@ import (
 	"hash/adler32"
 	"image"
 	"image/jpeg"
-	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -199,13 +198,14 @@ type ScreenCapturer struct {
 	outBuf     bytes.Buffer
 	tileBuf    bytes.Buffer
 
-	// Persistent GDI DIBSection resources (allocated once per monitor size, freed on Release)
-	hdcMem uintptr
-	hDib   uintptr
-	oldBmp uintptr
-	dibPtr unsafe.Pointer
-	dibW   int
-	dibH   int
+	// Persistent GDI DIBSection resources (allocated once per monitor size, freed on Release or desktop switch)
+	hdcMem          uintptr
+	hDib            uintptr
+	oldBmp          uintptr
+	dibPtr          unsafe.Pointer
+	dibW            int
+	dibH            int
+	lastDesktopName string
 }
 
 func NewScreenCapturer() *ScreenCapturer {
@@ -245,21 +245,21 @@ func (s *ScreenCapturer) Release() {
 }
 
 // CaptureRawBGRA captures monitor directly into persistent CreateDIBSection memory (zero per-frame alloc / GetDIBits copy!),
-// and computes a fast C sampled hash so static screens skip encoding completely.
-func (s *ScreenCapturer) CaptureRawBGRA(monitorID int) ([]byte, int, int, uint32, error) {
+// and cleanly switches desktops (Default <-> Winlogon) on the caller's pinned OS thread.
+func (s *ScreenCapturer) CaptureRawBGRA(monitorID int) ([]byte, int, int, uint32, bool, error) {
+	switched := false
 	if isServiceAgent {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		syncThreadToInputDesktop()
+		switched = syncCaptureDesktopIfChanged(&s.lastDesktopName, s.releaseDIB)
 	}
 	left, top, width, height := GetMonitorRect(monitorID)
 	if width <= 0 || height <= 0 {
-		return nil, 0, 0, 0, fmt.Errorf("invalid monitor size")
+		return nil, 0, 0, 0, switched, fmt.Errorf("invalid monitor size")
 	}
 
 	hdcScreen, _, _ := procGetDC.Call(0)
 	if hdcScreen == 0 {
-		return nil, 0, 0, 0, fmt.Errorf("GetDC failed")
+		s.releaseDIB()
+		return nil, 0, 0, 0, switched, fmt.Errorf("GetDC failed")
 	}
 	defer procReleaseDC.Call(0, hdcScreen)
 
@@ -267,7 +267,7 @@ func (s *ScreenCapturer) CaptureRawBGRA(monitorID int) ([]byte, int, int, uint32
 		s.releaseDIB()
 		hdcMem, _, _ := procCreateCompatDC.Call(hdcScreen)
 		if hdcMem == 0 {
-			return nil, 0, 0, 0, fmt.Errorf("CreateCompatibleDC failed")
+			return nil, 0, 0, 0, switched, fmt.Errorf("CreateCompatibleDC failed")
 		}
 		var bi bitmapInfo
 		bi.bmiHeader.biSize = uint32(unsafe.Sizeof(bi.bmiHeader))
@@ -287,7 +287,7 @@ func (s *ScreenCapturer) CaptureRawBGRA(monitorID int) ([]byte, int, int, uint32
 		)
 		if hDib == 0 || bits == nil {
 			procDeleteDC.Call(hdcMem)
-			return nil, 0, 0, 0, fmt.Errorf("CreateDIBSection failed")
+			return nil, 0, 0, 0, switched, fmt.Errorf("CreateDIBSection failed")
 		}
 		oldBmp, _, _ := procSelectObject.Call(hdcMem, hDib)
 		s.hdcMem = hdcMem
@@ -304,11 +304,12 @@ func (s *ScreenCapturer) CaptureRawBGRA(monitorID int) ([]byte, int, int, uint32
 	)
 	if ok == 0 {
 		s.releaseDIB()
-		return nil, 0, 0, 0, fmt.Errorf("BitBlt failed")
+		s.lastDesktopName = ""
+		return nil, 0, 0, 0, switched, fmt.Errorf("BitBlt failed")
 	}
 
 	pix := unsafe.Slice((*byte)(s.dibPtr), width*height*4)
-	return pix, width, height, FastFrameHash(pix, width, height), nil
+	return pix, width, height, FastFrameHash(pix, width, height), switched, nil
 }
 
 // CaptureDelta captures the screen and returns either:

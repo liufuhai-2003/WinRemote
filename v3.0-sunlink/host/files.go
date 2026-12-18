@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
@@ -58,14 +60,93 @@ func ListDrives() []DriveInfo {
 	return drives
 }
 
+func expandUserProfilePath(raw, userProfile string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if userProfile != "" {
+		p = strings.ReplaceAll(p, "%USERPROFILE%", userProfile)
+		p = strings.ReplaceAll(p, "%UserProfile%", userProfile)
+		p = strings.ReplaceAll(p, "%userprofile%", userProfile)
+	}
+	return filepath.Clean(p)
+}
+
+func readDownloadsFromRegKey(root registry.Key, subKey, userProfile string) string {
+	k, err := registry.OpenKey(root, subKey, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue("{374DE290-123F-4565-9164-39C4925E467B}")
+	if err != nil || strings.TrimSpace(val) == "" {
+		return ""
+	}
+	p := expandUserProfilePath(val, userProfile)
+	if p == "" || strings.Contains(strings.ToLower(p), "systemprofile") {
+		return ""
+	}
+	if info, err := os.Stat(p); err == nil && info.IsDir() {
+		return p
+	}
+	return ""
+}
+
+// GetDefaultDownloadsDir resolves the active interactive Windows user's configured
+// Downloads folder (even when running as a LocalSystem Windows Service).
+func GetDefaultDownloadsDir() string {
+	const shellFoldersSub = `Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders`
+
+	// 1) Try HKCU first (works in normal user session)
+	if p := readDownloadsFromRegKey(registry.CURRENT_USER, shellFoldersSub, os.Getenv("USERPROFILE")); p != "" {
+		return p
+	}
+
+	// 2) Scan loaded user hives under HKEY_USERS (essential when running as LocalSystem Service)
+	if uk, err := registry.OpenKey(registry.USERS, "", registry.ENUMERATE_SUB_KEYS); err == nil {
+		if sids, err := uk.ReadSubKeyNames(-1); err == nil {
+			for _, sid := range sids {
+				if !strings.HasPrefix(sid, "S-1-5-21-") || strings.HasSuffix(sid, "_Classes") {
+					continue
+				}
+				userProfile := ""
+				if vk, err := registry.OpenKey(registry.USERS, sid+`\Volatile Environment`, registry.QUERY_VALUE); err == nil {
+					if up, _, err := vk.GetStringValue("USERPROFILE"); err == nil {
+						userProfile = strings.TrimSpace(up)
+					}
+					vk.Close()
+				}
+				if p := readDownloadsFromRegKey(registry.USERS, sid+`\`+shellFoldersSub, userProfile); p != "" {
+					uk.Close()
+					return p
+				}
+				if userProfile != "" {
+					dl := filepath.Join(userProfile, "Downloads")
+					if info, err := os.Stat(dl); err == nil && info.IsDir() {
+						uk.Close()
+						return dl
+					}
+				}
+			}
+		}
+		uk.Close()
+	}
+
+	// 3) Fallback to UserHomeDir/Downloads or UserHomeDir
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dl := filepath.Join(home, "Downloads")
+		if info, err := os.Stat(dl); err == nil && info.IsDir() {
+			return dl
+		}
+		return home
+	}
+	return `C:\`
+}
+
 func ListDirectory(pathStr string) (map[string]any, error) {
 	if strings.TrimSpace(pathStr) == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			pathStr = `C:\`
-		} else {
-			pathStr = home
-		}
+		pathStr = GetDefaultDownloadsDir()
 	}
 	clean := filepath.Clean(pathStr)
 	entries, err := os.ReadDir(clean)

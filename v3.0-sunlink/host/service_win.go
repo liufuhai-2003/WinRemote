@@ -24,9 +24,22 @@ var (
 	procOpenInputDesktop  = modUser32.NewProc("OpenInputDesktop")
 	procSetThreadDesktop  = modUser32.NewProc("SetThreadDesktop")
 	procCloseDesktop      = modUser32.NewProc("CloseDesktop")
+	procGetUserObjInfoW   = modUser32.NewProc("GetUserObjectInformationW")
 	procWTSGetActiveSess  = modKernel32.NewProc("WTSGetActiveConsoleSessionId")
 	procCreateProcAsUserW = modAdvapi32.NewProc("CreateProcessAsUserW")
 )
+
+const UOI_NAME = 2
+
+func getDesktopName(hDesk uintptr) string {
+	var buf [128]uint16
+	var needed uint32
+	r, _, _ := procGetUserObjInfoW.Call(hDesk, UOI_NAME, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)*2), uintptr(unsafe.Pointer(&needed)))
+	if r == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:])
+}
 
 // syncThreadToInputDesktop attaches the calling OS-locked thread to the currently active
 // Windows desktop (WinSta0\Default or WinSta0\Winlogon when running under LocalSystem Service).
@@ -36,6 +49,30 @@ func syncThreadToInputDesktop() {
 		procSetThreadDesktop.Call(hDesk)
 		procCloseDesktop.Call(hDesk)
 	}
+}
+
+// syncCaptureDesktopIfChanged checks whether the active Windows desktop switched (e.g. Default <-> Winlogon).
+// Only when the desktop actually changes does it invoke beforeSwitch (to free GDI handles so SetThreadDesktop
+// NEVER fails with ERROR_BUSY!) and attach the pinned capture thread to the new desktop.
+func syncCaptureDesktopIfChanged(curName *string, beforeSwitch func()) bool {
+	hDesk, _, _ := procOpenInputDesktop.Call(0, 0, DESKTOP_ALL_ACCESS)
+	if hDesk == 0 {
+		return false
+	}
+	defer procCloseDesktop.Call(hDesk)
+
+	name := getDesktopName(hDesk)
+	if name != "" && name == *curName {
+		return false
+	}
+	if beforeSwitch != nil {
+		beforeSwitch()
+	}
+	if r, _, _ := procSetThreadDesktop.Call(hDesk); r != 0 {
+		*curName = name
+		return true
+	}
+	return false
 }
 
 func isServiceInstalled() bool {

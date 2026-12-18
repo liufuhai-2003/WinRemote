@@ -1,10 +1,13 @@
 package com.winremote.app
 
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -17,6 +20,7 @@ import android.os.CancellationSignal
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.Editable
@@ -213,10 +217,25 @@ class RemoteActivity : AppCompatActivity() {
         focusImeProxy()
         // Note: onResume() runs right after onCreate() and starts connectDesktopWS() once cleanly!
         ui.postDelayed(hudTicker, 800L)
+        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+    }
+
+    private var isActivityForeground = false
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                if (isActivityForeground && syncScreenOff && !syncedOffBeforeResume && !isFinishing) {
+                    syncedOffBeforeResume = true
+                    sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off"))
+                }
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        isActivityForeground = true
         val wokeFromSync = syncedOffBeforeResume
         syncedOffBeforeResume = false
         if (!wsConnecting) {
@@ -239,8 +258,12 @@ class RemoteActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
-        // Sync screen-off: locks Windows (Win+L) + turns off display while keeping PC network awake
-        if (syncScreenOff && !isChangingConfigurations && !isFinishing) {
+        isActivityForeground = false
+        // Only lock & darken PC when the tablet/phone screen actually turns OFF (power button / folio cover).
+        // Simply switching SunLink to background while screen stays on leaves the PC completely untouched!
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val screenOff = pm != null && !pm.isInteractive
+        if (screenOff && syncScreenOff && !syncedOffBeforeResume && !isChangingConfigurations && !isFinishing) {
             syncedOffBeforeResume = true
             sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off"))
         }
@@ -1463,7 +1486,7 @@ class RemoteActivity : AppCompatActivity() {
                 val arr = o.optJSONArray("drives") ?: JSONArray()
                 ui.post {
                     drivesRow.removeAllViews()
-                    drivesRow.addView(makeChip("🏠用户目录", "#1E293B") { loadDir(home) })
+                    drivesRow.addView(makeChip("📥默认下载", "#1E293B") { loadDir(home) })
                     for (i in 0 until arr.length()) {
                         val d = arr.getJSONObject(i)
                         val p = d.getString("path")
@@ -1681,6 +1704,7 @@ class RemoteActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         destroyed = true
+        try { unregisterReceiver(screenOffReceiver) } catch (_: Exception) {}
         ui.removeCallbacks(hudTicker)
         ui.removeCallbacks(reconnectRunnable)
         p2pClient?.close()

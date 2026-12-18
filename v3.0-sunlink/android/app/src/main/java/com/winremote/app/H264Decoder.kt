@@ -46,10 +46,14 @@ class H264Decoder(
 
     fun setSurface(s: Surface?) {
         synchronized(lock) {
+            if (s != null && surface === s && codec != null) {
+                return
+            }
             surface = s
             if (s == null) {
                 releaseCodecLocked()
             } else {
+                releaseCodecLocked()
                 waitingForKey = true
             }
         }

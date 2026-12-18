@@ -334,19 +334,22 @@ func ExecutePowerAction(action string) {
 	}
 }
 
-// UnlockWithPassword wakes the display, dismisses the Windows Lock Screen curtain, and types the PIN/password
-// using real virtual-key strokes so both Windows 11 Hello PIN and standard passwords work 100% reliably.
+// UnlockWithPassword wakes the display, clicks center to dismiss the Windows 11 Lock Screen curtain reliably,
+// and types the PIN/password using real virtual-key strokes.
 func UnlockWithPassword(password string) {
 	if password == "" {
 		return
 	}
 	go func() {
 		ExecutePowerAction("wake_display")
-		time.Sleep(350 * time.Millisecond)
-		SendKey("space", "press")
-		time.Sleep(650 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond)
+		// Clicking screen center dismisses Windows 11 LockApp curtain 100% reliably (unlike Space alone!)
+		MoveMouseAbs(0.5, 0.5, 0)
+		time.Sleep(60 * time.Millisecond)
+		MouseButton("left", "click")
+		time.Sleep(750 * time.Millisecond)
 		SendPhysicalPasswordText(password)
-		time.Sleep(180 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 		SendKey("enter", "press")
 	}()
 }

@@ -45,7 +45,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
-            text = "☀️ SunLink  v3.6.1"
+            text = "☀️ SunLink  v3.6.2"
             setTextColor(Color.WHITE)
             textSize = 22f
             paint.isFakeBoldText = true
