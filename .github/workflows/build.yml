@@ -1,4 +1,4 @@
-name: Build Fullsun SunLink v3.6
+name: Build Fullsun SunLink v3.6.2
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
-            git commit -m "Update Fullsun SunLink v3.6 source tree" || true
+            git commit -m "Update Fullsun SunLink v3.6.2 source tree" || true
             git push origin main
           fi
 
@@ -121,7 +121,7 @@ jobs:
           path: v3.0-sunlink/android/SunLink.apk
 
   publish-release:
-    name: Publish Fullsun SunLink v3.6.0 Release
+    name: Publish Fullsun SunLink v3.6.2 Release
     needs: [build-windows-host, build-android-app]
     runs-on: ubuntu-latest
     steps:
@@ -135,16 +135,16 @@ jobs:
         with:
           name: SunLink-Android-APK
 
-      - name: Create or Update v3.6.1 Release
+      - name: Create or Update v3.6.2 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.6.1
+          tag_name: v3.6.2
           make_latest: true
-          name: Fullsun SunLink v3.6.1 (晴连 · 彻底修复 Win11 S0现代待机熄屏断连 · WMI 0%背光+锁屏)
+          name: Fullsun SunLink v3.6.2 (晴连 · 彻底修复锁屏桌面切换冻帧与指纹一键解锁 · 上传默认直达系统下载目录)
           body: |
-            ## ☀️ Fullsun SunLink (晴连) v3.6 下载
-            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 双击运行（永久维持防现代待机断网电源锁——熄屏后照样秒连、平板发起连接瞬间自动唤醒亮屏，支持系统服务模式锁屏输密码，**零外部 DLL 依赖**，待机约 12~16 MB）。
-            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（修复安卓 16 外接鼠标与键盘触控板左键长按拖动窗口/框选截屏，在**首页长按电脑卡片**即可直接填写电脑开机密码开启指纹一键解锁）。
+            ## ☀️ Fullsun SunLink (晴连) v3.6.2 下载
+            - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 替换运行（修复 Windows 11 锁屏 `Winlogon` / `Default` 桌面切换时抓屏冻帧在时钟壁纸的问题，指纹一键解锁自动点击划开锁屏并输入密码；文件上传默认自动读取 Windows 注册表系统默认下载目录，不硬编码 C 盘；**零外部 DLL 依赖**，待机约 12~16 MB）。
+            - **安卓平板 / 手机主控端**：下载 `SunLink.apk` 覆盖安装（修复 `SurfaceView` 尺寸微调导致 H.264 解码器重置卡 `0 FPS` 冻帧的 Bug；文件管理默认打开电脑系统下载目录）。
           files: |
             SunLink-Host.exe
             SunLink.apk
