@@ -554,6 +554,17 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 				cap := NewScreenCapturer()
 				defer cap.Release()
 
+				cfgMu.Lock()
+				initMon := monitorID
+				cfgMu.Unlock()
+				dxgiCap := OpenDXGICapturer(initMon)
+				lastDxgiRetry := time.Now()
+				defer func() {
+					if dxgiCap != nil {
+						dxgiCap.Close()
+					}
+				}()
+
 				var lastFrameHash uint32
 				hasLastFrame := false
 				lastMotionAt := time.Now()
@@ -651,7 +662,83 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 
 					t0 := time.Now()
 					tCap := nowMicros()
-					bgra, srcW, srcH, frameHash, capErr := cap.CaptureRawBGRA(mID)
+
+					// Reopen DXGI if user switched monitor, or periodically retry if DXGI was briefly busy during Win+L transition
+					if mID < 0 && dxgiCap != nil {
+						dxgiCap.Close()
+						dxgiCap = nil
+					} else if mID >= 0 && dxgiCap != nil && dxgiCap.monitorID != mID {
+						dxgiCap.Close()
+						dxgiCap = OpenDXGICapturer(mID)
+						lastDxgiRetry = time.Now()
+						ff = true
+						hasLastFrame = false
+					} else if mID >= 0 && dxgiCap == nil && time.Since(lastDxgiRetry) >= 300*time.Millisecond {
+						lastDxgiRetry = time.Now()
+						if opened := OpenDXGICapturer(mID); opened != nil {
+							dxgiCap = opened
+							ff = true
+							hasLastFrame = false
+						}
+					}
+
+					var bgra []byte
+					var srcW, srcH int
+					var frameHash uint32
+					var capErr error
+					isPolishFrame := false
+
+					if dxgiCap != nil {
+						wantPolish := polishPending && cod == "h264" && time.Since(lastMotionAt) >= 180*time.Millisecond
+						bgra, srcW, srcH, frameHash, capErr = dxgiCap.Capture(16, ff || wantPolish)
+						if capErr == errDXGIAccessLost {
+							// Desktop switched (Default <-> Winlogon / LockApp <-> LogonUI / UAC) or mode changed!
+							if time.Since(lastPing) >= 4*time.Second {
+								lastPing = time.Now()
+								if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+									workerDone <- true
+									return
+								}
+							}
+							time.Sleep(40 * time.Millisecond)
+							workerDone <- false
+							return
+						}
+						if capErr == errDXGIUnchanged {
+							if time.Since(lastPing) >= 4*time.Second {
+								lastPing = time.Now()
+								if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+									workerDone <- true
+									return
+								}
+							}
+							continue
+						}
+						if capErr != nil {
+							// Unexpected DXGI error: fall back to GDI temporarily and retry DXGI shortly
+							dxgiCap.Close()
+							dxgiCap = nil
+							lastDxgiRetry = time.Now()
+							bgra, srcW, srcH, frameHash, capErr = cap.CaptureRawBGRA(mID)
+						} else if !ff && hasLastFrame && frameHash == lastFrameHash {
+							if wantPolish {
+								isPolishFrame = true
+								polishPending = false
+							} else {
+								if time.Since(lastPing) >= 4*time.Second {
+									lastPing = time.Now()
+									if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+										workerDone <- true
+										return
+									}
+								}
+								continue
+							}
+						}
+					} else {
+						bgra, srcW, srcH, frameHash, capErr = cap.CaptureRawBGRA(mID)
+					}
+
 					capTenths := clampTenthsMs(nowMicros() - tCap)
 					if capErr != nil {
 						consecCapErr++
@@ -673,8 +760,7 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 					}
 					consecCapErr = 0
 
-					isPolishFrame := false
-					if !ff && hasLastFrame && frameHash == lastFrameHash {
+					if dxgiCap == nil && !ff && hasLastFrame && frameHash == lastFrameHash {
 						if polishPending && cod == "h264" && time.Since(lastMotionAt) >= 180*time.Millisecond {
 							isPolishFrame = true
 							polishPending = false
