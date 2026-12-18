@@ -135,12 +135,12 @@ jobs:
         with:
           name: SunLink-Android-APK
 
-      - name: Create or Update v3.6.0 Release
+      - name: Create or Update v3.6.1 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.6.0
+          tag_name: v3.6.1
           make_latest: true
-          name: Fullsun SunLink v3.6 (晴连 · 熄屏不断网秒唤醒 · 左键长按拖动修复 · 首页指纹密码入口)
+          name: Fullsun SunLink v3.6.1 (晴连 · 彻底修复 Win11 S0现代待机熄屏断连 · WMI 0%背光+锁屏)
           body: |
             ## ☀️ Fullsun SunLink (晴连) v3.6 下载
             - **Windows 电脑被控端**：下载 `SunLink-Host.exe` 双击运行（永久维持防现代待机断网电源锁——熄屏后照样秒连、平板发起连接瞬间自动唤醒亮屏，支持系统服务模式锁屏输密码，**零外部 DLL 依赖**，待机约 12~16 MB）。
