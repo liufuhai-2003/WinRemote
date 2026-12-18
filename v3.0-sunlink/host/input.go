@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -80,6 +81,11 @@ func makeKeyInput(ki keybdInput) winInput {
 func sendInputs(inputs []winInput) {
 	if len(inputs) == 0 {
 		return
+	}
+	if isServiceAgent {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		syncThreadToInputDesktop()
 	}
 	_, _, _ = procSendInput.Call(
 		uintptr(len(inputs)),

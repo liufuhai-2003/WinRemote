@@ -3,21 +3,28 @@ package com.winremote.app
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -51,18 +58,22 @@ import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
 import kotlin.concurrent.thread
+import kotlin.math.roundToInt
 
 class RemoteActivity : AppCompatActivity() {
 
+    private lateinit var hostId: String
     private lateinit var baseUrl: String
     private lateinit var sessionToken: String
     private lateinit var hostName: String
 
-    // Single unified compact top bar + Fullscreen exit button
+    // Single unified compact top bar
     private lateinit var topBarScroll: HorizontalScrollView
     private lateinit var desktopToolsGroup: LinearLayout
-    private lateinit var btnExitFullscreen: Button
-    private var isFullscreen = false
+    private lateinit var virtualMousePad: LinearLayout
+    private lateinit var btnQuickUnlock: Button
+    private var virtualMouseVisible = false
+    private var syncedOffBeforeResume = false
 
     // Tab buttons for visual active state
     private lateinit var tabBtnDesktop: Button
@@ -186,6 +197,7 @@ class RemoteActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        hostId = intent.getStringExtra("host_id") ?: ""
         hostName = intent.getStringExtra("host_name") ?: "Windows"
         baseUrl = intent.getStringExtra("base_url") ?: ""
         sessionToken = intent.getStringExtra("session_token") ?: ""
@@ -205,6 +217,8 @@ class RemoteActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val wokeFromSync = syncedOffBeforeResume
+        syncedOffBeforeResume = false
         if (!wsConnecting) {
             val stale = !wsConnected || desktopWs == null || (System.currentTimeMillis() - lastRxAtMs > 12_000L)
             if (stale) {
@@ -216,13 +230,18 @@ class RemoteActivity : AppCompatActivity() {
                 sendDesktopConfig()
             }
         }
+        if (wokeFromSync && HostStore.getWinPassword(this, hostId).isNotEmpty()) {
+            btnQuickUnlock.visibility = View.VISIBLE
+            ui.postDelayed({ triggerFingerprintUnlock() }, 450L)
+        }
         focusImeProxy()
     }
 
     override fun onStop() {
         super.onStop()
-        // Sync screen-off + physical tamper lock guard on host PC
+        // Sync screen-off: locks Windows (Win+L) + turns off display while keeping PC network awake
         if (syncScreenOff && !isChangingConfigurations && !isFinishing) {
+            syncedOffBeforeResume = true
             sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off"))
         }
     }
@@ -266,13 +285,11 @@ class RemoteActivity : AppCompatActivity() {
         topRow.addView(tabBtnFiles)
         topRow.addView(tabBtnTerminal)
 
-        // Desktop-specific controls placed right in the SAME single row!
+        // Desktop-specific controls placed right in the SAME single row (decluttered!)
         desktopToolsGroup = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-
-        desktopToolsGroup.addView(makeChip("⛶全屏", "#1E293B") { setFullscreenMode(true) })
 
         lateinit var audioBtn: Button
         audioBtn = makeChip("🔇音频:关", "#1E293B") {
@@ -307,22 +324,17 @@ class RemoteActivity : AppCompatActivity() {
         }
         desktopToolsGroup.addView(cursorBtn)
 
-        lateinit var modeBtn: Button
-        modeBtn = makeChip("👆触控板", "#1D4ED8") {
-            desktopView.trackpadMode = !desktopView.trackpadMode
-            modeBtn.text = if (desktopView.trackpadMode) "👆触控板" else "🎯直触"
-            modeBtn.background = chipBg(if (desktopView.trackpadMode) "#1D4ED8" else "#1E293B")
+        lateinit var vMouseBtn: Button
+        vMouseBtn = makeChip("🖱️虚拟鼠标", "#1E293B") {
+            virtualMouseVisible = !virtualMouseVisible
+            virtualMousePad.visibility = if (virtualMouseVisible) View.VISIBLE else View.GONE
+            vMouseBtn.background = chipBg(if (virtualMouseVisible) "#1D4ED8" else "#1E293B")
             focusImeProxy()
         }
-        desktopToolsGroup.addView(modeBtn)
+        desktopToolsGroup.addView(vMouseBtn)
 
         desktopToolsGroup.addView(makeChip("右键", "#1E293B") { sendMouseBtn("right", "click"); focusImeProxy() })
         desktopToolsGroup.addView(makeChip("双击", "#1E293B") { sendMouseBtn("left", "dblclick"); focusImeProxy() })
-        desktopToolsGroup.addView(makeChip("✂️截屏", "#1E293B") {
-            sendHotkey(listOf("win", "shift", "s"))
-            toast("已触发电脑截屏 (按 Esc 退出)")
-            focusImeProxy()
-        })
         desktopToolsGroup.addView(makeChip("Esc", "#1E293B") { sendKey("escape"); focusImeProxy() })
 
         lateinit var hudBtn: Button
@@ -344,12 +356,7 @@ class RemoteActivity : AppCompatActivity() {
             }
         })
         desktopToolsGroup.addView(makeChip("📋剪贴板", "#1E293B") { openClipboardDialog() })
-        desktopToolsGroup.addView(makeChip("⚙️画质", "#1E293B") { openSettingsDialog() })
-        desktopToolsGroup.addView(makeChip("🔄释键", "#1E293B") {
-            sendDesktopJson(JSONObject().put("type", "release_all"))
-            toast("已释放所有按键")
-            focusImeProxy()
-        })
+        desktopToolsGroup.addView(makeChip("⚙️设置", "#1E293B") { openSettingsDialog() })
 
         topRow.addView(desktopToolsGroup)
         topRow.addView(makeChip("✕", "#7F1D1D") { finish() })
@@ -371,53 +378,174 @@ class RemoteActivity : AppCompatActivity() {
         mainCol.addView(content)
         outerFrame.addView(mainCol)
 
-        // Floating translucent "Exit Fullscreen" pill in top-right corner (only visible in Fullscreen!)
-        btnExitFullscreen = Button(this).apply {
-            text = "↙ 退出全屏"
+        // Floating Fingerprint Quick-Unlock Pill (shown automatically when waking from sync lock!)
+        btnQuickUnlock = Button(this).apply {
+            text = "🔓 指纹一键解锁电脑"
             setTextColor(Color.WHITE)
-            textSize = 11f
+            textSize = 13f
             isAllCaps = false
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#990F172A"))
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), Color.parseColor("#6660A5FA"))
+                setColor(Color.parseColor("#DD1D4ED8"))
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), Color.parseColor("#93C5FD"))
             }
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply {
-                topMargin = dp(10)
-                rightMargin = dp(10)
+                bottomMargin = dp(28)
             }
             visibility = View.GONE
-            setOnClickListener { setFullscreenMode(false) }
+            setOnClickListener { triggerFingerprintUnlock() }
         }
-        outerFrame.addView(btnExitFullscreen)
+        outerFrame.addView(btnQuickUnlock)
+
+        // UU-Remote Style Floating Virtual Mouse Widget (toggleable via 🖱️虚拟鼠标)
+        virtualMousePad = buildVirtualMouseWidget()
+        outerFrame.addView(virtualMousePad)
 
         setContentView(outerFrame)
     }
 
-    private fun setFullscreenMode(enable: Boolean) {
-        isFullscreen = enable
-        topBarScroll.visibility = if (enable) View.GONE else View.VISIBLE
-        btnExitFullscreen.visibility = if (enable) View.VISIBLE else View.GONE
-
-        WindowCompat.setDecorFitsSystemWindows(window, !enable)
-        val controller = WindowInsetsControllerCompat(window, window.decorView)
-        if (enable) {
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        } else {
-            controller.show(WindowInsetsCompat.Type.systemBars())
+    private fun buildVirtualMouseWidget(): LinearLayout {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#B80F172A"))
+                cornerRadius = dp(24).toFloat()
+                setStroke(dp(1), Color.parseColor("#8860A5FA"))
+            }
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = FrameLayout.LayoutParams(dp(136), dp(160), Gravity.BOTTOM or Gravity.END).apply {
+                rightMargin = dp(20)
+                bottomMargin = dp(24)
+            }
+            visibility = View.GONE
         }
-        focusImeProxy()
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
+        }
+
+        val leftBtn = TextView(this).apply {
+            text = "左键"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC1E293B"))
+                cornerRadius = dp(12).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { rightMargin = dp(3) }
+            setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { sendMouseBtn("left", "down"); true }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { sendMouseBtn("left", "up"); true }
+                    else -> true
+                }
+            }
+        }
+
+        var wheelLastY = 0f
+        val wheelBtn = TextView(this).apply {
+            text = "滚\n轮"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#93C5FD"))
+            textSize = 10f
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC172554"))
+                cornerRadius = dp(10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(28), LinearLayout.LayoutParams.MATCH_PARENT).apply { rightMargin = dp(3) }
+            setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { wheelLastY = ev.y; true }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = ev.y - wheelLastY
+                        if (kotlin.math.abs(dy) > 6f) {
+                            sendDesktopJson(JSONObject().put("type", "wheel").put("dy", (dy * 5f).roundToInt()).put("dx", 0))
+                            wheelLastY = ev.y
+                        }
+                        true
+                    }
+                    else -> true
+                }
+            }
+        }
+
+        val rightBtn = TextView(this).apply {
+            text = "右键"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC1E293B"))
+                cornerRadius = dp(12).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { sendMouseBtn("right", "down"); true }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { sendMouseBtn("right", "up"); true }
+                    else -> true
+                }
+            }
+        }
+
+        btnRow.addView(leftBtn)
+        btnRow.addView(wheelBtn)
+        btnRow.addView(rightBtn)
+        box.addView(btnRow)
+
+        var padLastX = 0f
+        var padLastY = 0f
+        var padStartX = 0f
+        var padStartY = 0f
+        var padMoved = false
+        val body = TextView(this).apply {
+            text = "🖱️ 滑动移动光标\n轻点=左键"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 11f
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#88020617"))
+                cornerRadius = dp(16).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                topMargin = dp(5)
+            }
+            setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        padLastX = ev.rawX; padLastY = ev.rawY
+                        padStartX = ev.rawX; padStartY = ev.rawY
+                        padMoved = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - padLastX
+                        val dy = ev.rawY - padLastY
+                        if (kotlin.math.hypot((ev.rawX - padStartX).toDouble(), (ev.rawY - padStartY).toDouble()) > dp(6)) {
+                            padMoved = true
+                        }
+                        padLastX = ev.rawX; padLastY = ev.rawY
+                        val sens = 1.8f
+                        sendDesktopJson(JSONObject().put("type", "move_rel").put("dx", (dx * sens).roundToInt()).put("dy", (dy * sens).roundToInt()))
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!padMoved) sendMouseBtn("left", "click")
+                        true
+                    }
+                    else -> true
+                }
+            }
+        }
+        box.addView(body)
+        return box
     }
 
     private fun buildDesktopPanel(): FrameLayout {
@@ -827,6 +955,7 @@ class RemoteActivity : AppCompatActivity() {
     }
 
     private fun mapNonPrintableSpecialKey(code: Int): String? = when (code) {
+        KeyEvent.KEYCODE_SEARCH -> "f1" // Xiaomi Pad physical keyboard F1 key -> PixPin F1!
         KeyEvent.KEYCODE_SYSRQ -> "printscreen"
         KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "enter"
         KeyEvent.KEYCODE_DEL -> "backspace"
@@ -1090,24 +1219,92 @@ class RemoteActivity : AppCompatActivity() {
 
     private fun openPowerDialog() {
         val opts = arrayOf(
-            "🌙 安全熄屏（关屏+有人碰电脑自动锁屏，平板随时唤醒）",
+            "🔓 指纹一键解锁电脑（自动输密码）",
+            "🔒 同步熄屏并锁屏（Win+L + 关屏）",
             "☀️ 点亮 / 唤醒电脑屏幕",
-            "🔒 立即锁定电脑（Win+L 系统锁屏）",
+            "🔐 设置电脑开机密码（用于指纹解锁）",
             "🔄 重启电脑（需二次确认）",
             "⏻ 关闭电脑（需二次确认）"
         )
         AlertDialog.Builder(this)
-            .setTitle("⚡ 远程电源与屏幕控制")
+            .setTitle("⚡ 远程电源与安全锁屏")
             .setItems(opts) { _, which ->
                 when (which) {
-                    0 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off")); toast("已开启电脑安全熄屏保护") }
-                    1 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display")); toast("已点亮电脑屏幕") }
-                    2 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "lock")); toast("已锁定电脑") }
-                    3 -> confirmPower("restart", "确定要重启远程电脑吗？")
-                    4 -> confirmPower("shutdown", "确定要关闭远程电脑吗？关机后将断开连接。")
+                    0 -> triggerFingerprintUnlock()
+                    1 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off")); toast("已锁定电脑并关闭屏幕") }
+                    2 -> { sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display")); toast("已点亮电脑屏幕") }
+                    3 -> promptSaveWinPassword()
+                    4 -> confirmPower("restart", "确定要重启远程电脑吗？")
+                    5 -> confirmPower("shutdown", "确定要关闭远程电脑吗？关机后将断开连接。")
                 }
                 focusImeProxy()
             }.setOnDismissListener { focusImeProxy() }.show()
+    }
+
+    private fun promptSaveWinPassword() {
+        val inp = EditText(this).apply {
+            hint = "输入电脑 Windows 开机 PIN 或密码"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(HostStore.getWinPassword(this@RemoteActivity, hostId))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("🔐 保存电脑锁屏密码（仅存在本机）")
+            .setMessage("保存后，每次点亮平板验证指纹即可自动帮电脑输入密码解锁（建议同时在电脑托盘右键「安装为系统服务」以支持锁屏输入）。")
+            .setView(inp)
+            .setPositiveButton("保存") { _, _ ->
+                HostStore.updateWinPassword(this, hostId, inp.text.toString())
+                toast(if (inp.text.isNotEmpty()) "已保存电脑密码，支持指纹一键解锁" else "已清除保存的密码")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun triggerFingerprintUnlock() {
+        val pw = HostStore.getWinPassword(this, hostId)
+        if (pw.isEmpty()) {
+            promptSaveWinPassword()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val builder = BiometricPrompt.Builder(this)
+                    .setTitle("SunLink 指纹解锁电脑")
+                    .setSubtitle("验证通过后将自动向 $hostName 输入开机密码")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    builder.setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                } else {
+                    builder.setNegativeButton("取消", mainExecutor) { _, _ -> }
+                }
+                builder.build().authenticate(
+                    CancellationSignal(),
+                    mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                            btnQuickUnlock.visibility = View.GONE
+                            sendDesktopJson(JSONObject().put("type", "unlock_password").put("password", pw))
+                            toast("指纹验证通过，正在自动解锁电脑...")
+                        }
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            if (errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED &&
+                                errorCode != BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON
+                            ) {
+                                toast("验证未完成：$errString")
+                            }
+                        }
+                    }
+                )
+                return
+            } catch (_: Exception) {
+            }
+        }
+        // Fallback if device has no biometric hardware enrolled
+        btnQuickUnlock.visibility = View.GONE
+        sendDesktopJson(JSONObject().put("type", "unlock_password").put("password", pw))
+        toast("正在自动解锁电脑...")
     }
 
     private fun confirmPower(action: String, msg: String) {
@@ -1135,45 +1332,32 @@ class RemoteActivity : AppCompatActivity() {
     // --- Settings & Clipboard Dialogs ---
     private fun openSettingsDialog() {
         val items = mutableListOf<String>()
-        items.add("⚡ 局域网原画 60帧 x264 (100%原生 / 6.0Mbps / 60FPS)")
-        items.add("🚀 均衡高清 45帧 x264 (85%缩放 / 2.8Mbps / 45FPS)")
-        items.add("🌐 外网穿透流畅 30帧 x264 (70%缩放 / 1.5Mbps / 30FPS)")
-        items.add("🖼️ 极速分块流 SIMD TurboJPEG (80%缩放 / 45FPS)")
-        items.add("切换编码：当前为 ${if (useH264) "x264 零延迟视频流" else "TurboJPEG 分块流"}（点击切换）")
-        items.add("同步安全熄屏：${if (syncScreenOff) "已开启（平板熄屏关电脑屏，外人碰电脑自动锁机）" else "已关闭"}")
+        items.add("⚡ 超清原画 60帧 (100%原生 / 5.0Mbps)")
+        items.add("🚀 均衡高清 45帧 (85%缩放 / 2.5Mbps·默认)")
+        items.add("🌐 省流极速 30帧 (70%缩放 / 1.4Mbps)")
+        items.add("🔒 同步熄屏自动锁屏：${if (syncScreenOff) "已开启（平板熄屏电脑自动Win+L锁屏）" else "已关闭"}")
+        val hasPw = HostStore.getWinPassword(this, hostId).isNotEmpty()
+        items.add("🔐 电脑开机密码（指纹解锁）：${if (hasPw) "已保存（点击修改）" else "未设置（点击设置）"}")
         for ((id, name) in monitors) {
             items.add("切换显示器：$name [$id]")
         }
         AlertDialog.Builder(this)
-            .setTitle("画面、编码与显示器设置")
+            .setTitle("画质、锁屏与显示器设置")
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
-                    0 -> { useH264 = true; scale = 1.00; bitrateKbps = 6000; fps = 60 }
-                    1 -> { useH264 = true; scale = 0.85; bitrateKbps = 2800; fps = 45 }
-                    2 -> { useH264 = true; scale = 0.70; bitrateKbps = 1500; fps = 30 }
+                    0 -> { useH264 = true; videoSurfaceView.visibility = View.VISIBLE; scale = 1.00; bitrateKbps = 5000; fps = 60 }
+                    1 -> { useH264 = true; videoSurfaceView.visibility = View.VISIBLE; scale = 0.85; bitrateKbps = 2500; fps = 45 }
+                    2 -> { useH264 = true; videoSurfaceView.visibility = View.VISIBLE; scale = 0.70; bitrateKbps = 1400; fps = 30 }
                     3 -> {
-                        useH264 = false
-                        scale = 0.80
-                        quality = 70
-                        fps = 45
-                        videoSurfaceView.visibility = View.GONE
-                        desktopView.h264OverlayMode = false
+                        syncScreenOff = !syncScreenOff
+                        toast(if (syncScreenOff) "已开启同步熄屏自动锁屏" else "已关闭同步熄屏")
                     }
                     4 -> {
-                        useH264 = !useH264
-                        if (!useH264) {
-                            videoSurfaceView.visibility = View.GONE
-                            desktopView.h264OverlayMode = false
-                        } else {
-                            videoSurfaceView.visibility = View.VISIBLE
-                        }
-                    }
-                    5 -> {
-                        syncScreenOff = !syncScreenOff
-                        toast(if (syncScreenOff) "已开启同步安全熄屏" else "已关闭同步熄屏")
+                        promptSaveWinPassword()
+                        return@setItems
                     }
                     else -> {
-                        val mIdx = which - 6
+                        val mIdx = which - 5
                         if (mIdx in monitors.indices) monitorId = monitors[mIdx].first
                     }
                 }
@@ -1183,9 +1367,17 @@ class RemoteActivity : AppCompatActivity() {
     }
 
     private fun openClipboardDialog() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val localText = try {
+            cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+
         val box = EditText(this).apply {
             hint = "正在读取电脑剪贴板..."
             minLines = 4
+            if (localText.isNotEmpty()) setText(localText)
         }
         thread {
             try {
@@ -1194,14 +1386,20 @@ class RemoteActivity : AppCompatActivity() {
                 val resp = HostStore.httpClient.newCall(req).execute()
                 val txt = JSONObject(resp.body?.string() ?: "{}").optString("text", "")
                 resp.close()
-                ui.post { box.setText(txt) }
+                if (txt.isNotEmpty()) {
+                    ui.post {
+                        if (box.text.isNullOrEmpty()) box.setText(txt)
+                        box.hint = "电脑剪贴板：$txt"
+                    }
+                }
             } catch (_: Exception) {
             }
         }
         AlertDialog.Builder(this)
-            .setTitle("剪贴板同步")
+            .setTitle("📋 双向剪贴板同步")
+            .setMessage(if (localText.isNotEmpty()) "已自动读取本机刚复制的内容（可直接点「发送到电脑」），也可点「读取电脑」拉取电脑剪贴板。" else "可直接粘贴或输入文字发送到电脑，或读取电脑剪贴板。")
             .setView(box)
-            .setPositiveButton("发送到电脑") { _, _ ->
+            .setPositiveButton("📤 发送到电脑") { _, _ ->
                 val txt = box.text.toString()
                 thread {
                     try {
@@ -1215,10 +1413,21 @@ class RemoteActivity : AppCompatActivity() {
                     }
                 }
             }
-            .setNeutralButton("复制到本机") { _, _ ->
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("WinRemote", box.text.toString()))
-                toast("已复制到平板/手机剪贴板")
+            .setNeutralButton("📥 读取电脑并复制") { _, _ ->
+                thread {
+                    try {
+                        val req = Request.Builder().url("$baseUrl/api/clipboard")
+                            .header("X-Session-Token", sessionToken).get().build()
+                        val resp = HostStore.httpClient.newCall(req).execute()
+                        val txt = JSONObject(resp.body?.string() ?: "{}").optString("text", "")
+                        resp.close()
+                        ui.post {
+                            cm.setPrimaryClip(ClipData.newPlainText("SunLink", txt))
+                            toast(if (txt.isNotEmpty()) "已将电脑剪贴板复制到本机" else "电脑剪贴板为空")
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
             }
             .setNegativeButton("关闭", null)
             .setOnDismissListener { focusImeProxy() }
@@ -1300,13 +1509,28 @@ class RemoteActivity : AppCompatActivity() {
                 val url = "$baseUrl/api/files/download?path=${URLEncoder.encode(remotePath, "UTF-8")}"
                 val req = Request.Builder().url(url).header("X-Session-Token", sessionToken).get().build()
                 val resp = HostStore.httpClient.newCall(req).execute()
-                val dlDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
-                val outFile = File(dlDir, fileName)
-                resp.body?.byteStream()?.use { inp ->
-                    outFile.outputStream().use { out -> inp.copyTo(out) }
+                val savedHint: String
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/SunLink")
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw Exception("无法写入系统下载目录")
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        resp.body?.byteStream()?.use { inp -> inp.copyTo(out) }
+                    }
+                    savedHint = "Download/SunLink/$fileName"
+                } else {
+                    val dlDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                    val outFile = File(dlDir, fileName)
+                    resp.body?.byteStream()?.use { inp ->
+                        outFile.outputStream().use { out -> inp.copyTo(out) }
+                    }
+                    savedHint = outFile.absolutePath
                 }
                 resp.close()
-                ui.post { toast("下载完成：${outFile.absolutePath}") }
+                ui.post { Toast.makeText(this, "下载完成，已保存至：\n$savedHint", Toast.LENGTH_LONG).show() }
             } catch (e: Exception) {
                 ui.post { toast("下载失败：${e.message}") }
             }
@@ -1314,7 +1538,7 @@ class RemoteActivity : AppCompatActivity() {
     }
 
     private fun uploadSelectedUri(uri: Uri) {
-        toast("正在上传文件...")
+        toast("正在上传至电脑目录：$currentDir")
         thread {
             try {
                 var fileName = "upload.bin"
@@ -1330,7 +1554,7 @@ class RemoteActivity : AppCompatActivity() {
                 val req = Request.Builder().url(url).header("X-Session-Token", sessionToken).post(body).build()
                 HostStore.httpClient.newCall(req).execute().close()
                 ui.post {
-                    toast("上传完成：$fileName")
+                    Toast.makeText(this, "上传完成，已保存到电脑：\n$currentDir\\$fileName", Toast.LENGTH_LONG).show()
                     loadDir(currentDir)
                 }
             } catch (e: Exception) {

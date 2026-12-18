@@ -161,14 +161,14 @@ int sl_x264_encode_bgra_internal(
         param.i_keyint_min = fps;
         param.i_log_level = X264_LOG_NONE;
 
-        // Sharp desktop text with tight per-frame VBV cap so WAN/Frp tunnels never suffer burst stalls
+        // Sharp desktop text with smooth 4-frame VBV cap (prevents scroll ghosting while staying SakuraFrp-friendly)
         param.rc.i_rc_method = X264_RC_CRF;
-        param.rc.f_rf_constant = (kbps <= 1500) ? 27.0f : ((kbps <= 2200) ? 25.0f : 23.0f);
-        param.rc.f_rf_constant_max = 36.0f;
+        param.rc.f_rf_constant = (kbps <= 1500) ? 24.5f : ((kbps <= 2200) ? 22.5f : 21.0f);
+        param.rc.f_rf_constant_max = 31.0f;
         param.rc.i_vbv_max_bitrate = kbps;
-        int vbv_buf = (kbps * 2) / fps; // ~2-frame ultra-tight burst cap for smooth SakuraFrp TCP!
-        if (vbv_buf < 100) vbv_buf = 100;
-        if (vbv_buf > kbps / 2) vbv_buf = kbps / 2;
+        int vbv_buf = (kbps * 4) / fps;
+        if (vbv_buf < 180) vbv_buf = 180;
+        if (vbv_buf > kbps) vbv_buf = kbps;
         param.rc.i_vbv_buffer_size = vbv_buf;
 
         x264_param_apply_profile(&param, "baseline");
@@ -196,11 +196,11 @@ int sl_x264_encode_bgra_internal(
     } else if (g_x264.kbps != kbps) {
         // Live ABR bitrate adjustment via x264_encoder_reconfig: ZERO encoder restart, ZERO IDR spike!
         g_x264.param.rc.i_vbv_max_bitrate = kbps;
-        int vbv_buf = (kbps * 2) / fps;
-        if (vbv_buf < 100) vbv_buf = 100;
-        if (vbv_buf > kbps / 2) vbv_buf = kbps / 2;
+        int vbv_buf = (kbps * 4) / fps;
+        if (vbv_buf < 180) vbv_buf = 180;
+        if (vbv_buf > kbps) vbv_buf = kbps;
         g_x264.param.rc.i_vbv_buffer_size = vbv_buf;
-        g_x264.param.rc.f_rf_constant = (kbps <= 1500) ? 27.0f : ((kbps <= 2200) ? 25.0f : 23.0f);
+        g_x264.param.rc.f_rf_constant = (kbps <= 1500) ? 24.5f : ((kbps <= 2200) ? 22.5f : 21.0f);
         x264_encoder_reconfig(g_x264.enc, &g_x264.param);
         g_x264.kbps = kbps;
     }

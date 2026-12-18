@@ -40,8 +40,9 @@ class AudioPlayer {
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                                 .build()
                         )
-                        .setBufferSizeInBytes(minBuf * 2)
+                        .setBufferSizeInBytes(minBuf)
                         .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                         .build()
                     at.play()
                     track = at

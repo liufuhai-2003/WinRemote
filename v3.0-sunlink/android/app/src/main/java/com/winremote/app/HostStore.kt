@@ -20,7 +20,8 @@ data class HostEntry(
     val id: String,
     var name: String,
     var url: String,
-    var deviceToken: String = ""
+    var deviceToken: String = "",
+    var winPassword: String = ""
 )
 
 object HostStore {
@@ -65,7 +66,8 @@ object HostStore {
                         id = o.optString("id", UUID.randomUUID().toString()),
                         name = o.optString("name", "Windows 电脑"),
                         url = o.optString("url", ""),
-                        deviceToken = o.optString("device_token", "")
+                        deviceToken = o.optString("device_token", ""),
+                        winPassword = o.optString("win_password", "")
                     )
                 )
             }
@@ -83,6 +85,7 @@ object HostStore {
                     put("name", h.name)
                     put("url", normalizeUrl(h.url))
                     put("device_token", h.deviceToken)
+                    if (h.winPassword.isNotEmpty()) put("win_password", h.winPassword)
                 }
             )
         }
@@ -94,6 +97,18 @@ object HostStore {
         val hosts = loadHosts(ctx)
         hosts.find { it.id == hostId }?.let {
             it.deviceToken = token
+            saveHosts(ctx, hosts)
+        }
+    }
+
+    fun getWinPassword(ctx: Context, hostId: String): String {
+        return loadHosts(ctx).find { it.id == hostId }?.winPassword ?: ""
+    }
+
+    fun updateWinPassword(ctx: Context, hostId: String, pw: String) {
+        val hosts = loadHosts(ctx)
+        hosts.find { it.id == hostId }?.let {
+            it.winPassword = pw
             saveHosts(ctx, hosts)
         }
     }

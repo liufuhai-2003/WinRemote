@@ -37,6 +37,7 @@ const (
 	IDM_REVOKE    = 1004
 	IDM_EXIT      = 1005
 	IDM_REMOTE_PC = 1006
+	IDM_SERVICE   = 1007
 )
 
 var (
@@ -197,6 +198,28 @@ func (t *TrayApp) wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uint
 				}
 				procPostQuitMessage.Call(0)
 			}
+		case IDM_SERVICE:
+			if isServiceInstalled() {
+				if err := uninstallService(); err != nil {
+					go showInfoBox("SunLink 系统服务", "卸载系统服务失败："+err.Error())
+				} else {
+					go showInfoBox("SunLink 系统服务", "已卸载系统服务，恢复为普通托盘模式。")
+				}
+			} else {
+				if !isRunningAsAdmin() {
+					go showInfoBox("SunLink 系统服务", "请先点击「以管理员身份重启」，再安装系统服务。")
+					return 0
+				}
+				if t.onExit != nil {
+					t.onExit()
+				}
+				if err := installAndStartService(); err != nil {
+					showInfoBox("SunLink 系统服务", "安装系统服务失败："+err.Error())
+				} else {
+					showInfoBox("SunLink 系统服务", "系统服务已安装并启动！\n\n现在即使电脑锁屏（Win+L）或重启到登录界面，平板依然可以远程看到画面并通过指纹一键自动输密码解锁。")
+				}
+				procPostQuitMessage.Call(0)
+			}
 		case IDM_REVOKE:
 			t.auth.RevokeAllTrusted()
 			go showInfoBox("WinRemote", "已清除所有已信任设备并断开现有连接。")
@@ -228,6 +251,11 @@ func (t *TrayApp) showMenu() {
 	appendMenuItem(hMenu, autoFlags, IDM_AUTOSTART, "开机自动启动")
 	if !isRunningAsAdmin() {
 		appendMenuItem(hMenu, MF_STRING, IDM_ADMIN, "以管理员身份重启（支持截图/系统窗口）")
+	}
+	if isServiceInstalled() {
+		appendMenuItem(hMenu, MF_STRING|MF_CHECKED, IDM_SERVICE, "🛡️ 卸载系统服务（当前支持锁屏解锁）")
+	} else {
+		appendMenuItem(hMenu, MF_STRING, IDM_SERVICE, "🛡️ 安装为系统服务（支持锁屏远程输密码）")
 	}
 	appendMenuItem(hMenu, MF_SEPARATOR, 0, "")
 	appendMenuItem(hMenu, MF_STRING, IDM_REVOKE, "清除所有已信任设备")

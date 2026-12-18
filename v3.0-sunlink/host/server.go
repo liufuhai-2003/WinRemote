@@ -486,7 +486,7 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 				audioCap.Close()
 			}
 		}()
-		ticker := time.NewTicker(25 * time.Millisecond)
+		ticker := time.NewTicker(15 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -529,6 +529,8 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		lastPing := time.Now()
 		var lastFrameHash uint32
 		hasLastFrame := false
+		lastMotionAt := time.Now()
+		polishPending := false
 		lastCodec := ""
 		wasUdpActive := false
 		lastModeSent := ""
@@ -615,15 +617,21 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
+			isPolishFrame := false
 			if !ff && hasLastFrame && frameHash == lastFrameHash {
-				if time.Since(lastPing) >= 5*time.Second {
-					lastPing = time.Now()
-					if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
-						return
+				if polishPending && cod == "h264" && time.Since(lastMotionAt) >= 180*time.Millisecond {
+					isPolishFrame = true
+					polishPending = false
+				} else {
+					if time.Since(lastPing) >= 5*time.Second {
+						lastPing = time.Now()
+						if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+							return
+						}
 					}
+					time.Sleep(12 * time.Millisecond)
+					continue
 				}
-				time.Sleep(12 * time.Millisecond)
-				continue
 			}
 
 			if sc < 0.25 {
@@ -670,12 +678,20 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 				lastAbrUp = time.Now()
 			}
 
+			encodeKbps := abrKbps
+			if isPolishFrame || ff {
+				encodeKbps = br // Always use full crisp HD bitrate on wake/keyframe & static polish frame!
+				if ff {
+					abrKbps = br
+				}
+			}
+
 			nextSeq := uint16(atomic.AddUint32(&sentSeq, 1))
 			var pkt []byte
 			var err error
 
 			if cod == "h264" {
-				pkt, _, err = EncodeH264V2(bgra, srcW, srcH, outW, outH, f, abrKbps, ff, nextSeq, capTenths)
+				pkt, _, err = EncodeH264V2(bgra, srcW, srcH, outW, outH, f, encodeKbps, ff, nextSeq, capTenths)
 				if err != nil {
 					// Seamless fallback to SIMD TurboJPEG tiles
 					pkt, _, err = EncodeTilesV2(bgra, srcW, srcH, outW, outH, q, true, nextSeq, capTenths)
@@ -693,6 +709,10 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			} else {
+				if !isPolishFrame {
+					lastMotionAt = time.Now()
+					polishPending = true
+				}
 				lastFrameHash = frameHash
 				hasLastFrame = true
 				tSend := time.Now()
@@ -867,6 +887,18 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		case "power":
 			if act, ok := msg["action"].(string); ok {
 				ExecutePowerAction(act)
+				if act == "wake_display" {
+					cfgMu.Lock()
+					forceFull = true
+					cfgMu.Unlock()
+				}
+			}
+		case "unlock_password":
+			if pw, ok := msg["password"].(string); ok && pw != "" {
+				UnlockWithPassword(pw)
+				cfgMu.Lock()
+				forceFull = true
+				cfgMu.Unlock()
 			}
 		case "move_abs":
 			NotifyRemoteInput()

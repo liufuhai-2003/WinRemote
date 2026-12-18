@@ -38,7 +38,7 @@ class DesktopView(context: Context) : View(context) {
     }
 
     var inputListener: InputListener? = null
-    var trackpadMode: Boolean = true
+    var trackpadMode: Boolean = false // Default to Direct Touch per user preference!
     var h264OverlayMode: Boolean = false
         set(value) {
             field = value
@@ -96,10 +96,14 @@ class DesktopView(context: Context) : View(context) {
         }
     }
 
-    // External mouse state
+    // External mouse state (single clean event source in onTouchEvent — zero double-click!)
     private var lastHoverSent = 0L
     private var activeMouseButton: String? = null
-    private var buttonEventActive = false
+    // Double-tap-and-drag state for phone/tablet direct-touch dragging
+    private var lastTapUpTime = 0L
+    private var lastTapUpX = 0f
+    private var lastTapUpY = 0f
+    private var fingerDragHeld = false
 
     init {
         setBackgroundColor(Color.parseColor("#020617"))
@@ -285,38 +289,6 @@ class DesktopView(context: Context) : View(context) {
                     }
                     return true
                 }
-                MotionEvent.ACTION_BUTTON_PRESS -> {
-                    val btn = when (event.actionButton) {
-                        MotionEvent.BUTTON_SECONDARY -> "right"
-                        MotionEvent.BUTTON_TERTIARY -> "middle"
-                        else -> "left"
-                    }
-                    buttonEventActive = true
-                    activeMouseButton = btn
-                    val norm = toNorm(event.x, event.y)
-                    if (norm != null) {
-                        inputListener?.onMouseBtn(btn, "down", norm.first, norm.second)
-                    } else {
-                        inputListener?.onMouseBtn(btn, "down")
-                    }
-                    return true
-                }
-                MotionEvent.ACTION_BUTTON_RELEASE -> {
-                    val btn = when (event.actionButton) {
-                        MotionEvent.BUTTON_SECONDARY -> "right"
-                        MotionEvent.BUTTON_TERTIARY -> "middle"
-                        else -> activeMouseButton ?: "left"
-                    }
-                    buttonEventActive = false
-                    activeMouseButton = null
-                    val norm = toNorm(event.x, event.y)
-                    if (norm != null) {
-                        inputListener?.onMouseBtn(btn, "up", norm.first, norm.second)
-                    } else {
-                        inputListener?.onMouseBtn(btn, "up")
-                    }
-                    return true
-                }
             }
         }
         return super.onGenericMotionEvent(event)
@@ -337,7 +309,6 @@ class DesktopView(context: Context) : View(context) {
         val norm = toNorm(event.x, event.y)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (buttonEventActive) return true
                 val btn = when {
                     (event.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> "right"
                     (event.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> "middle"
@@ -360,7 +331,6 @@ class DesktopView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (buttonEventActive) return true
                 val btn = activeMouseButton
                 activeMouseButton = null
                 if (btn != null) {
@@ -389,11 +359,21 @@ class DesktopView(context: Context) : View(context) {
                 startY = event.y
                 lastX = event.x
                 lastY = event.y
+                fingerDragHeld = false
                 if (!trackpadMode) {
-                    toNorm(event.x, event.y)?.let { (nx, ny) ->
-                        inputListener?.onMoveAbs(nx, ny)
+                    val norm = toNorm(event.x, event.y)
+                    val tapSlop = 28f * resources.displayMetrics.density
+                    if (touchStartTime - lastTapUpTime < 280L &&
+                        hypot((event.x - lastTapUpX).toDouble(), (event.y - lastTapUpY).toDouble()) < tapSlop &&
+                        norm != null
+                    ) {
+                        // Double-tap-and-hold -> UU-Remote style left-button drag!
+                        fingerDragHeld = true
+                        inputListener?.onMouseBtn("left", "down", norm.first, norm.second)
+                    } else {
+                        norm?.let { (nx, ny) -> inputListener?.onMoveAbs(nx, ny) }
+                        uiHandler.postDelayed(longPressRunnable, 450)
                     }
-                    uiHandler.postDelayed(longPressRunnable, 550)
                 }
                 return true
             }
@@ -443,10 +423,19 @@ class DesktopView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 uiHandler.removeCallbacks(longPressRunnable)
-                val dt = System.currentTimeMillis() - touchStartTime
-                if (touchCount == 2 && !twoFingerMoved && dt < 350) {
+                val now = System.currentTimeMillis()
+                val dt = now - touchStartTime
+                if (fingerDragHeld) {
+                    fingerDragHeld = false
+                    toNorm(event.x, event.y)?.let { (nx, ny) ->
+                        inputListener?.onMouseBtn("left", "up", nx, ny)
+                    } ?: inputListener?.onMouseBtn("left", "up")
+                } else if (touchCount == 2 && !twoFingerMoved && dt < 350) {
                     inputListener?.onMouseBtn("right", "click")
                 } else if (touchCount == 1 && !moved && !longPressed && dt < 350) {
+                    lastTapUpTime = now
+                    lastTapUpX = startX
+                    lastTapUpY = startY
                     if (trackpadMode) {
                         inputListener?.onMouseBtn("left", "click")
                     } else {

@@ -7,6 +7,7 @@ import (
 	"hash/adler32"
 	"image"
 	"image/jpeg"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -246,6 +247,11 @@ func (s *ScreenCapturer) Release() {
 // CaptureRawBGRA captures monitor directly into persistent CreateDIBSection memory (zero per-frame alloc / GetDIBits copy!),
 // and computes a fast C sampled hash so static screens skip encoding completely.
 func (s *ScreenCapturer) CaptureRawBGRA(monitorID int) ([]byte, int, int, uint32, error) {
+	if isServiceAgent {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		syncThreadToInputDesktop()
+	}
 	left, top, width, height := GetMonitorRect(monitorID)
 	if width <= 0 || height <= 0 {
 		return nil, 0, 0, 0, fmt.Errorf("invalid monitor size")

@@ -67,7 +67,7 @@ AudioCaptureCtx* audio_create(void) {
         ctx->isFloat = (memcmp(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_SL, sizeof(GUID)) == 0);
     }
 
-    REFERENCE_TIME hnsDur = 1000000; // 100ms buffer
+    REFERENCE_TIME hnsDur = 400000; // 40ms low-latency loopback buffer
     hr = ctx->client->Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_LOOPBACK,

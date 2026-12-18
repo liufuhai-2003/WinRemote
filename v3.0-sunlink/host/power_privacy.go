@@ -61,7 +61,44 @@ var (
 	syncGuardActive   bool
 	userPrivacyActive bool
 	lastRemoteInputAt time.Time
+
+	powerKeeperOnce sync.Once
+	powerStateCh    = make(chan uintptr, 4)
 )
+
+// startPowerKeeper pins a single OS thread so SetThreadExecutionState(ES_CONTINUOUS | ...)
+// NEVER gets lost across Go goroutine thread migrations (prevents Modern Standby Wi-Fi drops!).
+func setPersistentPowerState(flags uintptr) {
+	powerKeeperOnce.Do(func() {
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			var curFlags uintptr = ES_CONTINUOUS
+			ticker := time.NewTicker(25 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case f := <-powerStateCh:
+					curFlags = f
+					procSetThreadExecSt.Call(curFlags)
+				case <-ticker.C:
+					if curFlags != ES_CONTINUOUS {
+						procSetThreadExecSt.Call(curFlags)
+					}
+				}
+			}
+		}()
+	})
+	select {
+	case powerStateCh <- flags:
+	default:
+		select {
+		case <-powerStateCh:
+		default:
+		}
+		powerStateCh <- flags
+	}
+}
 
 func NotifyRemoteInput() {
 	guardMu.Lock()
@@ -83,7 +120,7 @@ func ClearSessionPowerState() {
 	userPrivacyActive = false
 	guardMu.Unlock()
 	SetPrivacyScreen(false)
-	procSetThreadExecSt.Call(ES_CONTINUOUS)
+	setPersistentPowerState(ES_CONTINUOUS)
 }
 
 var (
@@ -196,6 +233,7 @@ func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 func ExecutePowerAction(action string) {
 	switch action {
 	case "lock":
+		setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
 		guardMu.Lock()
 		syncGuardActive = false
 		guardMu.Unlock()
@@ -208,12 +246,23 @@ func ExecutePowerAction(action string) {
 		cmd := exec.Command("shutdown", "/s", "/t", "3")
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		_ = cmd.Start()
-	case "monitor_off", "sync_off":
-		// Keep CPU + Wi-Fi 100% awake (no Modern Standby disconnect!) while darkening & guarding physical PC
-		procSetThreadExecSt.Call(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
+	case "monitor_off":
+		setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
 		SetPrivacyScreen(true)
 		procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
 		startPhysicalTamperGuard()
+	case "sync_off":
+		// Keep CPU + Wi-Fi 100% alive on a pinned OS thread, lock Windows immediately (true Win+L security!),
+		// and turn off display backlight!
+		setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
+		guardMu.Lock()
+		syncGuardActive = false
+		guardMu.Unlock()
+		procLockWorkStation.Call()
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
+		}()
 	case "wake_display":
 		guardMu.Lock()
 		syncGuardActive = false
@@ -222,12 +271,28 @@ func ExecutePowerAction(action string) {
 		guardMu.Unlock()
 
 		SetPrivacyScreen(keepPriv)
-		procSetThreadExecSt.Call(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
+		setPersistentPowerState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
 		procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, ^uintptr(0)) // -1
 		NotifyRemoteInput()
 		MoveMouseRel(1, 0)
 		MoveMouseRel(-1, 0)
 	}
+}
+
+// UnlockWithPassword wakes the display, dismisses the Windows Lock Screen curtain, and types the PIN/password.
+func UnlockWithPassword(password string) {
+	if password == "" {
+		return
+	}
+	go func() {
+		ExecutePowerAction("wake_display")
+		time.Sleep(380 * time.Millisecond)
+		SendKey("space", "press")
+		time.Sleep(600 * time.Millisecond)
+		SendUnicodeText(password)
+		time.Sleep(180 * time.Millisecond)
+		SendKey("enter", "press")
+	}()
 }
 
 func startPhysicalTamperGuard() {
