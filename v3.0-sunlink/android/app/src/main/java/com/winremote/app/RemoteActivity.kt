@@ -359,7 +359,14 @@ class RemoteActivity : AppCompatActivity() {
         desktopToolsGroup.addView(makeChip("⚙️设置", "#1E293B") { openSettingsDialog() })
 
         topRow.addView(desktopToolsGroup)
-        topRow.addView(makeChip("✕", "#7F1D1D") { finish() })
+        topRow.addView(makeChip("✕", "#7F1D1D") {
+            if (syncScreenOff) {
+                sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off"))
+                ui.postDelayed({ finish() }, 120L)
+            } else {
+                finish()
+            }
+        })
         topBarScroll.addView(topRow)
         mainCol.addView(topBarScroll)
 
@@ -652,6 +659,9 @@ class RemoteActivity : AppCompatActivity() {
                     sendFrameAck(seq)
                 }
                 override fun onCanvasInteracted() {
+                    if (::btnQuickUnlock.isInitialized && btnQuickUnlock.visibility == View.VISIBLE) {
+                        btnQuickUnlock.visibility = View.GONE
+                    }
                     if (kbdBar.visibility != View.VISIBLE && currentFocus != imeProxy) {
                         focusImeProxy()
                     }
@@ -1085,7 +1095,12 @@ class RemoteActivity : AppCompatActivity() {
                 wsConnected = true
                 lastRxAtMs = System.currentTimeMillis()
                 reconnectDelayMs = 600L
-                ui.post { statusLabel.text = "🟢 $hostName" }
+                ui.post {
+                    statusLabel.text = "🟢 $hostName"
+                    if (HostStore.getWinPassword(this@RemoteActivity, hostId).isNotEmpty()) {
+                        btnQuickUnlock.visibility = View.VISIBLE
+                    }
+                }
                 sendDesktopJson(JSONObject().put("type", "power").put("action", "wake_display"))
                 sendDesktopConfig()
 

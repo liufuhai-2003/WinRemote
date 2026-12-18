@@ -3,6 +3,8 @@ package main
 import (
 	"os/exec"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -61,10 +63,37 @@ var (
 	syncGuardActive   bool
 	userPrivacyActive bool
 	lastRemoteInputAt time.Time
+	savedBrightness   int = -1
 
 	powerKeeperOnce sync.Once
 	powerStateCh    = make(chan uintptr, 4)
 )
+
+func getLaptopBrightness() int {
+	cmd := exec.Command("powershell", "-NoProfile", "-Command", "(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness).CurrentBrightness")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
+	if err != nil {
+		return -1
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || v < 0 || v > 100 {
+		return -1
+	}
+	return v
+}
+
+func setLaptopBrightness(level int) {
+	if level < 0 {
+		level = 0
+	} else if level > 100 {
+		level = 100
+	}
+	script := "(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightnessMethods).WmiSetBrightness(1, " + strconv.Itoa(level) + ")"
+	cmd := exec.Command("powershell", "-NoProfile", "-Command", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = cmd.Run()
+}
 
 // startPowerKeeper pins a single OS thread so SetThreadExecutionState(ES_CONTINUOUS | ...)
 // NEVER gets lost across Go goroutine thread migrations (prevents Modern Standby Wi-Fi drops!).
@@ -120,9 +149,8 @@ func ClearSessionPowerState() {
 	userPrivacyActive = false
 	guardMu.Unlock()
 	SetPrivacyScreen(false)
-	// Keep ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED (WITHOUT ES_DISPLAY_REQUIRED) even when 0 clients are connected:
-	// the monitor still turns off cleanly, while Windows 11 Modern Standby NEVER kills Wi-Fi / SakuraFrp!
-	setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
+	// On Windows 11 Modern Standby (S0ix) laptops, ES_DISPLAY_REQUIRED prevents DAM from freezing SakuraFrp & SunLink!
+	setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
 }
 
 var (
@@ -231,15 +259,31 @@ func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	return r
 }
 
+func lockWindowsInteractive() {
+	go func() {
+		if isServiceAgent {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			syncThreadToInputDesktop()
+		}
+		r, _, _ := procLockWorkStation.Call()
+		if r == 0 {
+			cmd := exec.Command("rundll32.exe", "user32.dll,LockWorkStation")
+			cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+			_ = cmd.Run()
+		}
+	}()
+}
+
 // ExecutePowerAction handles lock / restart / shutdown / monitor_off / sync_off / wake_display.
 func ExecutePowerAction(action string) {
 	switch action {
 	case "lock":
-		setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
+		setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
 		guardMu.Lock()
 		syncGuardActive = false
 		guardMu.Unlock()
-		procLockWorkStation.Call()
+		lockWindowsInteractive()
 	case "restart":
 		cmd := exec.Command("shutdown", "/r", "/t", "3")
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -248,33 +292,41 @@ func ExecutePowerAction(action string) {
 		cmd := exec.Command("shutdown", "/s", "/t", "3")
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		_ = cmd.Start()
-	case "monitor_off":
-		setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
-		SetPrivacyScreen(true)
-		procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
-		startPhysicalTamperGuard()
-	case "sync_off":
-		// Keep CPU + Wi-Fi 100% alive on a pinned OS thread, lock Windows immediately (true Win+L security!),
-		// and turn off display backlight!
-		setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
+	case "monitor_off", "sync_off":
+		// NEVER send SC_MONITORPOWER=2 on Windows 11 S0ix laptops (which triggers Modern Standby DAM freeze of SakuraFrp!).
+		// Instead: keep S0ix awake (ES_DISPLAY_REQUIRED), dim laptop backlight to 0%, and trigger real Win+L Password Lock!
+		setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
 		guardMu.Lock()
 		syncGuardActive = false
 		guardMu.Unlock()
-		procLockWorkStation.Call()
 		go func() {
-			time.Sleep(350 * time.Millisecond)
-			procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
+			cur := getLaptopBrightness()
+			guardMu.Lock()
+			if cur > 0 && savedBrightness < 0 {
+				savedBrightness = cur
+			}
+			guardMu.Unlock()
+			setLaptopBrightness(0)
 		}()
+		lockWindowsInteractive()
 	case "wake_display":
 		guardMu.Lock()
 		syncGuardActive = false
 		keepPriv := userPrivacyActive
+		restoreBr := savedBrightness
+		savedBrightness = -1
 		lastRemoteInputAt = time.Now()
 		guardMu.Unlock()
 
 		SetPrivacyScreen(keepPriv)
 		setPersistentPowerState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
-		procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, ^uintptr(0)) // -1
+		go func(target int) {
+			if target > 0 {
+				setLaptopBrightness(target)
+			} else if cur := getLaptopBrightness(); cur == 0 {
+				setLaptopBrightness(50)
+			}
+		}(restoreBr)
 		NotifyRemoteInput()
 		SendKey("shift", "up")
 		MoveMouseRel(2, 0)
@@ -282,17 +334,18 @@ func ExecutePowerAction(action string) {
 	}
 }
 
-// UnlockWithPassword wakes the display, dismisses the Windows Lock Screen curtain, and types the PIN/password.
+// UnlockWithPassword wakes the display, dismisses the Windows Lock Screen curtain, and types the PIN/password
+// using real virtual-key strokes so both Windows 11 Hello PIN and standard passwords work 100% reliably.
 func UnlockWithPassword(password string) {
 	if password == "" {
 		return
 	}
 	go func() {
 		ExecutePowerAction("wake_display")
-		time.Sleep(380 * time.Millisecond)
+		time.Sleep(350 * time.Millisecond)
 		SendKey("space", "press")
-		time.Sleep(600 * time.Millisecond)
-		SendUnicodeText(password)
+		time.Sleep(650 * time.Millisecond)
+		SendPhysicalPasswordText(password)
 		time.Sleep(180 * time.Millisecond)
 		SendKey("enter", "press")
 	}()

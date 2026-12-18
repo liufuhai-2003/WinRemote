@@ -446,6 +446,35 @@ func SendUnicodeText(text string) {
 	sendInputs(list)
 }
 
+// SendPhysicalPasswordText injects real virtual-key + scan-code strokes (with Shift for uppercase/symbols)
+// so Windows 11 Hello PIN and LogonUI Password boxes accept every character 100% reliably.
+func SendPhysicalPasswordText(text string) {
+	for _, r := range text {
+		if r >= 0x20 && r <= 0x7E {
+			res, _, _ := procVkKeyScanW.Call(uintptr(r))
+			if int16(res) != -1 {
+				vk := uint16(res & 0xFF)
+				shift := (res & 0x0100) != 0
+				if shift {
+					sendInputs([]winInput{vkInput(0xA0, false)})
+					time.Sleep(10 * time.Millisecond)
+				}
+				sendInputs([]winInput{vkInput(vk, false)})
+				time.Sleep(15 * time.Millisecond)
+				sendInputs([]winInput{vkInput(vk, true)})
+				if shift {
+					time.Sleep(10 * time.Millisecond)
+					sendInputs([]winInput{vkInput(0xA0, true)})
+				}
+				time.Sleep(25 * time.Millisecond)
+				continue
+			}
+		}
+		SendUnicodeText(string(r))
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func maxInt(a, b int) int {
 	if a > b {
 		return a

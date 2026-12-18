@@ -45,7 +45,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
-            text = "☀️ SunLink  v3.6"
+            text = "☀️ SunLink  v3.6.1"
             setTextColor(Color.WHITE)
             textSize = 22f
             paint.isFakeBoldText = true
@@ -88,7 +88,7 @@ class MainActivity : AppCompatActivity() {
 
         if (hosts.isEmpty()) {
             listContainer.addView(TextView(this).apply {
-                text = "还没有添加电脑。\n\n点击右上角「+ 添加电脑」，填入 SakuraFrp 地址（如 https://frp-use.com:56925）或局域网地址（如 http://192.168.1.5:8765）即可随时一键连接。"
+                text = "还没有添加电脑。\n\n点击右上角「+ 添加电脑」，填入内网穿透地址（如 https://your-frp-domain:端口）或局域网地址（如 http://192.168.1.5:8765）即可随时一键连接。"
                 setTextColor(Color.parseColor("#94A3B8"))
                 textSize = 14f
                 setPadding(dp(12), dp(40), dp(12), dp(20))
@@ -165,7 +165,7 @@ class MainActivity : AppCompatActivity() {
             setText(existing?.name ?: "")
         }
         val urlInput = EditText(this).apply {
-            hint = "地址（如：https://frp-use.com:56925）"
+            hint = "地址（如：https://your-frp-domain:端口）"
             setText(existing?.url ?: "")
         }
         val pwInput = EditText(this).apply {
