@@ -40,6 +40,7 @@ var (
 	procGetMonitorInfoW   = modUser32.NewProc("GetMonitorInfoW")
 	procCreateCompatDC    = modGdi32.NewProc("CreateCompatibleDC")
 	procCreateCompatBmp   = modGdi32.NewProc("CreateCompatibleBitmap")
+	procCreateDIBSection  = modGdi32.NewProc("CreateDIBSection")
 	procSelectObject      = modGdi32.NewProc("SelectObject")
 	procBitBlt            = modGdi32.NewProc("BitBlt")
 	procGetDIBits         = modGdi32.NewProc("GetDIBits")
@@ -183,7 +184,7 @@ func GetMonitorRect(monitorID int) (left, top, width, height int) {
 	return m.Left, m.Top, m.Width, m.Height
 }
 
-// ScreenCapturer reuses memory buffers and supports both H.264 scaled BGRA and 96x96 dirty-tile JPEG.
+// ScreenCapturer reuses persistent CreateDIBSection memory (eliminates per-frame 16MB bitmap alloc & GetDIBits copy!).
 type ScreenCapturer struct {
 	rawBGRA    []byte
 	scaledBGRA []byte
@@ -196,6 +197,14 @@ type ScreenCapturer struct {
 	lastMon    int
 	outBuf     bytes.Buffer
 	tileBuf    bytes.Buffer
+
+	// Persistent GDI DIBSection resources (allocated once per monitor size, freed on Release)
+	hdcMem uintptr
+	hDib   uintptr
+	oldBmp uintptr
+	dibPtr unsafe.Pointer
+	dibW   int
+	dibH   int
 }
 
 func NewScreenCapturer() *ScreenCapturer {
@@ -206,7 +215,26 @@ func (s *ScreenCapturer) Reset() {
 	s.tileHashes = nil
 }
 
+func (s *ScreenCapturer) releaseDIB() {
+	if s.hdcMem != 0 && s.oldBmp != 0 {
+		procSelectObject.Call(s.hdcMem, s.oldBmp)
+		s.oldBmp = 0
+	}
+	if s.hDib != 0 {
+		procDeleteObject.Call(s.hDib)
+		s.hDib = 0
+	}
+	if s.hdcMem != 0 {
+		procDeleteDC.Call(s.hdcMem)
+		s.hdcMem = 0
+	}
+	s.dibPtr = nil
+	s.dibW = 0
+	s.dibH = 0
+}
+
 func (s *ScreenCapturer) Release() {
+	s.releaseDIB()
 	s.rawBGRA = nil
 	s.scaledBGRA = nil
 	s.scaledImg = nil
@@ -215,17 +243,12 @@ func (s *ScreenCapturer) Release() {
 	s.tileBuf.Reset()
 }
 
-// CaptureRawBGRA captures monitor directly into the reused rawBGRA buffer without Go-side scaling copy,
-// and computes a fast checksum so static screens can skip H.264 encoding completely.
+// CaptureRawBGRA captures monitor directly into persistent CreateDIBSection memory (zero per-frame alloc / GetDIBits copy!),
+// and computes a fast C sampled hash so static screens skip encoding completely.
 func (s *ScreenCapturer) CaptureRawBGRA(monitorID int) ([]byte, int, int, uint32, error) {
 	left, top, width, height := GetMonitorRect(monitorID)
 	if width <= 0 || height <= 0 {
 		return nil, 0, 0, 0, fmt.Errorf("invalid monitor size")
-	}
-
-	needed := width * height * 4
-	if len(s.rawBGRA) != needed {
-		s.rawBGRA = make([]byte, needed)
 	}
 
 	hdcScreen, _, _ := procGetDC.Call(0)
@@ -234,48 +257,52 @@ func (s *ScreenCapturer) CaptureRawBGRA(monitorID int) ([]byte, int, int, uint32
 	}
 	defer procReleaseDC.Call(0, hdcScreen)
 
-	hdcMem, _, _ := procCreateCompatDC.Call(hdcScreen)
-	if hdcMem == 0 {
-		return nil, 0, 0, 0, fmt.Errorf("CreateCompatibleDC failed")
-	}
-	defer procDeleteDC.Call(hdcMem)
+	if s.hdcMem == 0 || s.hDib == 0 || s.dibPtr == nil || s.dibW != width || s.dibH != height {
+		s.releaseDIB()
+		hdcMem, _, _ := procCreateCompatDC.Call(hdcScreen)
+		if hdcMem == 0 {
+			return nil, 0, 0, 0, fmt.Errorf("CreateCompatibleDC failed")
+		}
+		var bi bitmapInfo
+		bi.bmiHeader.biSize = uint32(unsafe.Sizeof(bi.bmiHeader))
+		bi.bmiHeader.biWidth = int32(width)
+		bi.bmiHeader.biHeight = -int32(height) // top-down BGRA
+		bi.bmiHeader.biPlanes = 1
+		bi.bmiHeader.biBitCount = 32
+		bi.bmiHeader.biCompression = 0
 
-	hbm, _, _ := procCreateCompatBmp.Call(hdcScreen, uintptr(width), uintptr(height))
-	if hbm == 0 {
-		return nil, 0, 0, 0, fmt.Errorf("CreateCompatibleBitmap failed")
+		var bits unsafe.Pointer
+		hDib, _, _ := procCreateDIBSection.Call(
+			hdcMem,
+			uintptr(unsafe.Pointer(&bi)),
+			DIB_RGB_COLORS,
+			uintptr(unsafe.Pointer(&bits)),
+			0, 0,
+		)
+		if hDib == 0 || bits == nil {
+			procDeleteDC.Call(hdcMem)
+			return nil, 0, 0, 0, fmt.Errorf("CreateDIBSection failed")
+		}
+		oldBmp, _, _ := procSelectObject.Call(hdcMem, hDib)
+		s.hdcMem = hdcMem
+		s.hDib = hDib
+		s.oldBmp = oldBmp
+		s.dibPtr = bits
+		s.dibW = width
+		s.dibH = height
 	}
-	defer procDeleteObject.Call(hbm)
-
-	oldObj, _, _ := procSelectObject.Call(hdcMem, hbm)
-	defer procSelectObject.Call(hdcMem, oldObj)
 
 	ok, _, _ := procBitBlt.Call(
-		hdcMem, 0, 0, uintptr(width), uintptr(height),
+		s.hdcMem, 0, 0, uintptr(width), uintptr(height),
 		hdcScreen, uintptr(int32(left)), uintptr(int32(top)), SRCCOPY,
 	)
 	if ok == 0 {
+		s.releaseDIB()
 		return nil, 0, 0, 0, fmt.Errorf("BitBlt failed")
 	}
 
-	var bi bitmapInfo
-	bi.bmiHeader.biSize = uint32(unsafe.Sizeof(bi.bmiHeader))
-	bi.bmiHeader.biWidth = int32(width)
-	bi.bmiHeader.biHeight = -int32(height)
-	bi.bmiHeader.biPlanes = 1
-	bi.bmiHeader.biBitCount = 32
-	bi.bmiHeader.biCompression = 0
-
-	lines, _, _ := procGetDIBits.Call(
-		hdcMem, hbm, 0, uintptr(height),
-		uintptr(unsafe.Pointer(&s.rawBGRA[0])),
-		uintptr(unsafe.Pointer(&bi)),
-		DIB_RGB_COLORS,
-	)
-	if lines == 0 {
-		return nil, 0, 0, 0, fmt.Errorf("GetDIBits failed")
-	}
-
-	return s.rawBGRA, width, height, FastFrameHash(s.rawBGRA, width, height), nil
+	pix := unsafe.Slice((*byte)(s.dibPtr), width*height*4)
+	return pix, width, height, FastFrameHash(pix, width, height), nil
 }
 
 // CaptureDelta captures the screen and returns either:

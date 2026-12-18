@@ -55,6 +55,14 @@ class H264Decoder(
         }
     }
 
+    /** Called immediately on UDP packet loss: drops corrupt delta P-frames until clean IDR arrives (0% mosaic artifacts). */
+    fun notifyPacketLoss() {
+        synchronized(lock) {
+            pendingFrames.clear()
+            waitingForKey = true
+        }
+    }
+
     fun decodePacket(bytes: ByteArray): Boolean {
         val arriveNs = System.nanoTime()
         val type = bytes[0].toInt() and 0xFF

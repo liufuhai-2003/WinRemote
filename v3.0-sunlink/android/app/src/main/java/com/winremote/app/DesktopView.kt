@@ -99,6 +99,7 @@ class DesktopView(context: Context) : View(context) {
     // External mouse state
     private var lastHoverSent = 0L
     private var activeMouseButton: String? = null
+    private var buttonEventActive = false
 
     init {
         setBackgroundColor(Color.parseColor("#020617"))
@@ -284,6 +285,38 @@ class DesktopView(context: Context) : View(context) {
                     }
                     return true
                 }
+                MotionEvent.ACTION_BUTTON_PRESS -> {
+                    val btn = when (event.actionButton) {
+                        MotionEvent.BUTTON_SECONDARY -> "right"
+                        MotionEvent.BUTTON_TERTIARY -> "middle"
+                        else -> "left"
+                    }
+                    buttonEventActive = true
+                    activeMouseButton = btn
+                    val norm = toNorm(event.x, event.y)
+                    if (norm != null) {
+                        inputListener?.onMouseBtn(btn, "down", norm.first, norm.second)
+                    } else {
+                        inputListener?.onMouseBtn(btn, "down")
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    val btn = when (event.actionButton) {
+                        MotionEvent.BUTTON_SECONDARY -> "right"
+                        MotionEvent.BUTTON_TERTIARY -> "middle"
+                        else -> activeMouseButton ?: "left"
+                    }
+                    buttonEventActive = false
+                    activeMouseButton = null
+                    val norm = toNorm(event.x, event.y)
+                    if (norm != null) {
+                        inputListener?.onMouseBtn(btn, "up", norm.first, norm.second)
+                    } else {
+                        inputListener?.onMouseBtn(btn, "up")
+                    }
+                    return true
+                }
             }
         }
         return super.onGenericMotionEvent(event)
@@ -304,6 +337,7 @@ class DesktopView(context: Context) : View(context) {
         val norm = toNorm(event.x, event.y)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (buttonEventActive) return true
                 val btn = when {
                     (event.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> "right"
                     (event.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> "middle"
@@ -312,22 +346,29 @@ class DesktopView(context: Context) : View(context) {
                 activeMouseButton = btn
                 if (norm != null) {
                     inputListener?.onMouseBtn(btn, "down", norm.first, norm.second)
+                } else {
+                    inputListener?.onMouseBtn(btn, "down")
                 }
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 val now = System.currentTimeMillis()
-                if (now - lastHoverSent >= 12 && norm != null) {
+                if (now - lastHoverSent >= 10 && norm != null) {
                     lastHoverSent = now
                     inputListener?.onMoveAbs(norm.first, norm.second)
                 }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (buttonEventActive) return true
                 val btn = activeMouseButton
                 activeMouseButton = null
                 if (btn != null) {
-                    inputListener?.onMouseBtn(btn, "up")
+                    if (norm != null) {
+                        inputListener?.onMouseBtn(btn, "up", norm.first, norm.second)
+                    } else {
+                        inputListener?.onMouseBtn(btn, "up")
+                    }
                 }
                 return true
             }
@@ -369,7 +410,8 @@ class DesktopView(context: Context) : View(context) {
                 if (event.pointerCount == 1 && touchCount == 1) {
                     val dx = event.x - lastX
                     val dy = event.y - lastY
-                    if (hypot((event.x - startX).toDouble(), (event.y - startY).toDouble()) > 10.0) {
+                    val tapSlop = 12f * resources.displayMetrics.density
+                    if (hypot((event.x - startX).toDouble(), (event.y - startY).toDouble()) > tapSlop) {
                         moved = true
                         uiHandler.removeCallbacks(longPressRunnable)
                     }

@@ -415,10 +415,11 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 	forceFull := true
 	audioEnabled := false
 
-	// Smart in-flight window + Direct UDP P2P transport (with instant seamless WebSocket fallback)
+	// Smart in-flight window + Live ABR + Direct UDP P2P transport
 	var sentSeq uint32
 	var ackedSeq uint32
 	var hasClientAck uint32
+	var clientRttMs int64 = 20 // updated from client ack/ping_rtt
 	ackSignal := make(chan struct{}, 1)
 	stopCh := make(chan struct{})
 
@@ -531,6 +532,8 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		lastCodec := ""
 		wasUdpActive := false
 		lastModeSent := ""
+		abrKbps := 2500
+		lastAbrUp := time.Now()
 
 		for {
 			select {
@@ -580,11 +583,14 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			// Over TCP WebSocket, cap in-flight queue to 4 frames to prevent TCP bufferbloat;
-			// over Direct UDP P2P, there is ZERO TCP head-of-line blocking (allow 8 in-flight)!
-			maxWin := uint16(4)
+			// Over TCP WebSocket (e.g. SakuraFrp), dynamically adapt in-flight window & bitrate to RTT
+			// so latency NEVER builds up into TCP bufferbloat!
+			curRtt := atomic.LoadInt64(&clientRttMs)
+			maxWin := uint16(3)
 			if udpActive {
-				maxWin = 8
+				maxWin = 6
+			} else if curRtt > 90 {
+				maxWin = 2
 			}
 			if atomic.LoadUint32(&hasClientAck) != 0 {
 				curSent := uint16(atomic.LoadUint32(&sentSeq))
@@ -634,12 +640,42 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 				outH = 64
 			}
 
+			// Live Adaptive Bitrate (ABR): keep SakuraFrp 10Mbps TCP smooth and responsive!
+			targetKbps := br
+			if !udpActive {
+				if curRtt > 140 {
+					if targetKbps > 1100 {
+						targetKbps = 1100
+					}
+				} else if curRtt > 75 {
+					if targetKbps > 1600 {
+						targetKbps = 1600
+					}
+				} else if curRtt > 30 {
+					if targetKbps > 2200 {
+						targetKbps = 2200
+					}
+				}
+			}
+			if abrKbps <= 0 || abrKbps > br {
+				abrKbps = targetKbps
+			} else if targetKbps < abrKbps {
+				abrKbps = targetKbps // react down immediately on congestion!
+				lastAbrUp = time.Now()
+			} else if targetKbps > abrKbps && time.Since(lastAbrUp) >= 1500*time.Millisecond {
+				abrKbps += 250
+				if abrKbps > targetKbps {
+					abrKbps = targetKbps
+				}
+				lastAbrUp = time.Now()
+			}
+
 			nextSeq := uint16(atomic.AddUint32(&sentSeq, 1))
 			var pkt []byte
 			var err error
 
 			if cod == "h264" {
-				pkt, _, err = EncodeH264V2(bgra, srcW, srcH, outW, outH, f, br, ff, nextSeq, capTenths)
+				pkt, _, err = EncodeH264V2(bgra, srcW, srcH, outW, outH, f, abrKbps, ff, nextSeq, capTenths)
 				if err != nil {
 					// Seamless fallback to SIMD TurboJPEG tiles
 					pkt, _, err = EncodeTilesV2(bgra, srcW, srcH, outW, outH, q, true, nextSeq, capTenths)
@@ -659,8 +695,16 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			} else {
 				lastFrameHash = frameHash
 				hasLastFrame = true
+				tSend := time.Now()
 				if err := sendMediaBin(pkt); err != nil {
 					return
+				}
+				if !udpActive && time.Since(tSend) > 30*time.Millisecond && abrKbps > 900 {
+					abrKbps = (abrKbps * 3) / 4
+					if abrKbps < 900 {
+						abrKbps = 900
+					}
+					lastAbrUp = time.Now()
 				}
 				if time.Since(lastPing) >= 5*time.Second {
 					lastPing = time.Now()
@@ -704,6 +748,9 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 				atomic.StoreUint32(&ackedSeq, uint32(uint16(seqVal)))
 			} else {
 				atomic.StoreUint32(&ackedSeq, atomic.LoadUint32(&sentSeq))
+			}
+			if rttVal, ok := msg["rtt"].(float64); ok && rttVal > 0 && rttVal < 10000 {
+				atomic.StoreInt64(&clientRttMs, int64(rttVal))
 			}
 			select {
 			case ackSignal <- struct{}{}:

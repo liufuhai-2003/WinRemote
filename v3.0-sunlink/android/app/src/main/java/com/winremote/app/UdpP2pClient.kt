@@ -22,7 +22,8 @@ import kotlin.concurrent.thread
  */
 class UdpP2pClient(
     private val onFrame: (ByteArray) -> Unit,
-    private val onRttUpdate: (rttMs: Long, mode: String) -> Unit
+    private val onRttUpdate: (rttMs: Long, mode: String) -> Unit,
+    private val onPacketLoss: () -> Unit = {}
 ) {
     companion object {
         private const val MAGIC0: Byte = 0x53 // 'S'
@@ -117,6 +118,14 @@ class UdpP2pClient(
         }
     }
 
+    private fun isCGNATorVPN(ip: String): Boolean {
+        val parts = ip.split('.')
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        return a == 100 && b in 64..127
+    }
+
     private fun gatherCandidates(ds: DatagramSocket): JSONArray {
         val out = JSONArray()
         val seen = HashSet<String>()
@@ -140,7 +149,7 @@ class UdpP2pClient(
                     when (ia) {
                         is Inet4Address -> {
                             val ip = ia.hostAddress ?: continue
-                            if (!ip.startsWith("169.254.")) {
+                            if (!ip.startsWith("169.254.") && !isCGNATorVPN(ip)) {
                                 addCand("$ip:$port", "LAN")
                             }
                         }
@@ -265,7 +274,8 @@ class UdpP2pClient(
                 val kind = o.optString("kind", "UDP").ifBlank { "UDP" }
                 if (raw.isEmpty() || !seen.add(raw)) continue
                 val isa = parseSocketAddr(raw)
-                if (isa != null) {
+                val hostIp = isa?.address?.hostAddress ?: ""
+                if (isa != null && !isCGNATorVPN(hostIp)) {
                     parsed.add(CandidateTarget(isa, kind))
                 }
             }
@@ -384,6 +394,7 @@ class UdpP2pClient(
     }
 
     private fun sendPLI() {
+        onPacketLoss()
         val now = System.currentTimeMillis()
         if (now - lastPliSentMs < 220L) return
         lastPliSentMs = now

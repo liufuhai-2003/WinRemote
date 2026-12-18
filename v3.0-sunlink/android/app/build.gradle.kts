@@ -11,8 +11,8 @@ android {
         applicationId = "com.winremote.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "3.3.0"
+        versionCode = 9
+        versionName = "3.4.0"
     }
 
     buildTypes {

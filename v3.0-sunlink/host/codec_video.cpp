@@ -88,6 +88,7 @@ void sl_scale_bgra(
 
 struct SLX264State {
     x264_t* enc;
+    x264_param_t param;
     int width;
     int height;
     int fps;
@@ -98,7 +99,7 @@ struct SLX264State {
     uint8_t* v_plane;
 };
 
-static SLX264State g_x264 = {nullptr, 0, 0, 0, 0, 0, nullptr, nullptr, nullptr};
+static SLX264State g_x264 = {};
 
 void sl_x264_close_internal() {
     if (g_x264.enc) {
@@ -135,7 +136,7 @@ int sl_x264_encode_bgra_internal(
     if (fps > 60) fps = 60;
     if (kbps < 300) kbps = 1200;
 
-    if (!g_x264.enc || g_x264.width != dw || g_x264.height != dh || g_x264.kbps != kbps || g_x264.fps != fps) {
+    if (!g_x264.enc || g_x264.width != dw || g_x264.height != dh || g_x264.fps != fps) {
         sl_x264_close_internal();
 
         x264_param_t param;
@@ -162,11 +163,11 @@ int sl_x264_encode_bgra_internal(
 
         // Sharp desktop text with tight per-frame VBV cap so WAN/Frp tunnels never suffer burst stalls
         param.rc.i_rc_method = X264_RC_CRF;
-        param.rc.f_rf_constant = (kbps <= 1800) ? 26.0f : 23.5f;
-        param.rc.f_rf_constant_max = 35.0f;
+        param.rc.f_rf_constant = (kbps <= 1500) ? 27.0f : ((kbps <= 2200) ? 25.0f : 23.0f);
+        param.rc.f_rf_constant_max = 36.0f;
         param.rc.i_vbv_max_bitrate = kbps;
-        int vbv_buf = (kbps * 3) / fps; // ~3-frame tight burst cap (smooths IDR without blurring text)
-        if (vbv_buf < 120) vbv_buf = 120;
+        int vbv_buf = (kbps * 2) / fps; // ~2-frame ultra-tight burst cap for smooth SakuraFrp TCP!
+        if (vbv_buf < 100) vbv_buf = 100;
         if (vbv_buf > kbps / 2) vbv_buf = kbps / 2;
         param.rc.i_vbv_buffer_size = vbv_buf;
 
@@ -174,6 +175,7 @@ int sl_x264_encode_bgra_internal(
 
         g_x264.enc = x264_encoder_open(&param);
         if (!g_x264.enc) return -3;
+        g_x264.param = param;
 
         size_t y_sz = static_cast<size_t>(dw) * dh;
         size_t uv_sz = y_sz >> 2;
@@ -191,6 +193,16 @@ int sl_x264_encode_bgra_internal(
         g_x264.kbps = kbps;
         g_x264.pts = 0;
         force_key = 1;
+    } else if (g_x264.kbps != kbps) {
+        // Live ABR bitrate adjustment via x264_encoder_reconfig: ZERO encoder restart, ZERO IDR spike!
+        g_x264.param.rc.i_vbv_max_bitrate = kbps;
+        int vbv_buf = (kbps * 2) / fps;
+        if (vbv_buf < 100) vbv_buf = 100;
+        if (vbv_buf > kbps / 2) vbv_buf = kbps / 2;
+        g_x264.param.rc.i_vbv_buffer_size = vbv_buf;
+        g_x264.param.rc.f_rf_constant = (kbps <= 1500) ? 27.0f : ((kbps <= 2200) ? 25.0f : 23.0f);
+        x264_encoder_reconfig(g_x264.enc, &g_x264.param);
+        g_x264.kbps = kbps;
     }
 
     sl_bgra_to_i420_scaled(bgra, pitch, sw, sh, g_x264.y_plane, g_x264.u_plane, g_x264.v_plane, dw, dh);

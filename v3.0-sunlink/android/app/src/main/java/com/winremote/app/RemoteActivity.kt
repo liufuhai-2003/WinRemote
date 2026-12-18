@@ -5,8 +5,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
-import android.graphics.Matrix
-import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -20,8 +18,8 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
-import android.view.Surface
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.BaseInputConnection
@@ -72,10 +70,10 @@ class RemoteActivity : AppCompatActivity() {
     private lateinit var tabBtnTerminal: Button
 
     private lateinit var desktopView: DesktopView
-    private lateinit var videoTextureView: TextureView
+    private lateinit var videoStage: FrameLayout
+    private lateinit var videoSurfaceView: SurfaceView
     private lateinit var h264Decoder: H264Decoder
     private val audioPlayer = AudioPlayer()
-    private var videoSurface: Surface? = null
     private var videoW = 0
     private var videoH = 0
 
@@ -465,36 +463,35 @@ class RemoteActivity : AppCompatActivity() {
             )
         }
 
-        val videoStage = FrameLayout(this).apply {
+        videoStage = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             setBackgroundColor(Color.parseColor("#020617"))
-        }
-
-        videoTextureView = TextureView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                    videoSurface?.release()
-                    videoSurface = Surface(st)
-                    h264Decoder.setSurface(videoSurface)
-                    applyTextureAspectFit()
-                }
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                    applyTextureAspectFit()
-                }
-                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                    h264Decoder.setSurface(null)
-                    videoSurface?.release()
-                    videoSurface = null
-                    return true
-                }
-                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                applySurfaceAspectFit()
             }
         }
-        videoStage.addView(videoTextureView)
+
+        // Hardware zero-copy SurfaceView (eliminates TextureView's ~16ms 1-frame GPU composition copy!)
+        videoSurfaceView = SurfaceView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    h264Decoder.setSurface(holder.surface)
+                    applySurfaceAspectFit()
+                }
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    h264Decoder.setSurface(holder.surface)
+                }
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    h264Decoder.setSurface(null)
+                }
+            })
+        }
+        videoStage.addView(videoSurfaceView)
 
         desktopView = DesktopView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -527,7 +524,7 @@ class RemoteActivity : AppCompatActivity() {
                     sendFrameAck(seq)
                 }
                 override fun onCanvasInteracted() {
-                    if (kbdBar.visibility != View.VISIBLE) {
+                    if (kbdBar.visibility != View.VISIBLE && currentFocus != imeProxy) {
                         focusImeProxy()
                     }
                 }
@@ -868,7 +865,9 @@ class RemoteActivity : AppCompatActivity() {
 
     private fun sendFrameAck(seq: Int) {
         if (p2pClient?.sendAck(seq) != true) {
-            sendDesktopJson(JSONObject().put("type", "ack").put("seq", seq))
+            val o = JSONObject().put("type", "ack").put("seq", seq)
+            if (statRttMs > 0L) o.put("rtt", statRttMs)
+            sendDesktopJson(o)
         }
     }
 
@@ -894,14 +893,18 @@ class RemoteActivity : AppCompatActivity() {
                         videoW = w
                         videoH = h
                         ui.post {
+                            videoSurfaceView.visibility = View.VISIBLE
                             desktopView.h264OverlayMode = true
                             desktopView.updateVideoDimensions(w, h)
-                            applyTextureAspectFit()
+                            applySurfaceAspectFit()
                         }
                     }
                     if (!h264Decoder.decodePacket(arr)) {
                         useH264 = false
-                        ui.post { desktopView.h264OverlayMode = false }
+                        ui.post {
+                            videoSurfaceView.visibility = View.GONE
+                            desktopView.h264OverlayMode = false
+                        }
                         sendDesktopConfig()
                     }
                 }
@@ -922,7 +925,10 @@ class RemoteActivity : AppCompatActivity() {
                     statEncMs = encT / 10f
                 }
                 if (desktopView.h264OverlayMode) {
-                    ui.post { desktopView.h264OverlayMode = false }
+                    ui.post {
+                        videoSurfaceView.visibility = View.GONE
+                        desktopView.h264OverlayMode = false
+                    }
                 }
                 desktopView.applyBinaryPacket(arr)
             }
@@ -963,6 +969,9 @@ class RemoteActivity : AppCompatActivity() {
                     onRttUpdate = { rtt, mode ->
                         statRttMs = rtt
                         statTransport = mode
+                    },
+                    onPacketLoss = {
+                        h264Decoder.notifyPacketLoss()
                     }
                 )
                 p2pClient = p2p
@@ -1050,24 +1059,18 @@ class RemoteActivity : AppCompatActivity() {
         desktopWs?.send(o.toString())
     }
 
-    private fun applyTextureAspectFit() {
-        val vw = videoTextureView.width.toFloat()
-        val vh = videoTextureView.height.toFloat()
-        if (vw <= 0f || vh <= 0f || videoW <= 0 || videoH <= 0) return
-        val videoAspect = videoW.toFloat() / videoH.toFloat()
-        val viewAspect = vw / vh
-        val sx: Float
-        val sy: Float
-        if (videoAspect > viewAspect) {
-            sx = 1f
-            sy = viewAspect / videoAspect
-        } else {
-            sx = videoAspect / viewAspect
-            sy = 1f
+    private fun applySurfaceAspectFit() {
+        if (!::videoStage.isInitialized || !::videoSurfaceView.isInitialized) return
+        val vw = videoStage.width
+        val vh = videoStage.height
+        if (vw <= 0 || vh <= 0 || videoW <= 0 || videoH <= 0) return
+        val scale = minOf(vw.toFloat() / videoW.toFloat(), vh.toFloat() / videoH.toFloat())
+        val dw = (videoW * scale).toInt().coerceAtLeast(1)
+        val dh = (videoH * scale).toInt().coerceAtLeast(1)
+        val lp = videoSurfaceView.layoutParams as? FrameLayout.LayoutParams
+        if (lp == null || lp.width != dw || lp.height != dh) {
+            videoSurfaceView.layoutParams = FrameLayout.LayoutParams(dw, dh, Gravity.CENTER)
         }
-        val m = Matrix()
-        m.setScale(sx, sy, vw / 2f, vh / 2f)
-        videoTextureView.setTransform(m)
     }
 
     private fun sendDesktopConfig() {
@@ -1153,11 +1156,17 @@ class RemoteActivity : AppCompatActivity() {
                         scale = 0.80
                         quality = 70
                         fps = 45
+                        videoSurfaceView.visibility = View.GONE
                         desktopView.h264OverlayMode = false
                     }
                     4 -> {
                         useH264 = !useH264
-                        if (!useH264) desktopView.h264OverlayMode = false
+                        if (!useH264) {
+                            videoSurfaceView.visibility = View.GONE
+                            desktopView.h264OverlayMode = false
+                        } else {
+                            videoSurfaceView.visibility = View.VISIBLE
+                        }
                     }
                     5 -> {
                         syncScreenOff = !syncScreenOff
@@ -1441,7 +1450,6 @@ class RemoteActivity : AppCompatActivity() {
         ws?.close(1000, "closed")
         termWs?.close(1000, "closed")
         h264Decoder.release()
-        videoSurface?.release()
         audioPlayer.release()
         desktopView.releaseBitmap()
         super.onDestroy()

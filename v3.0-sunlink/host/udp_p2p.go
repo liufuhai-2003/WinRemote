@@ -51,6 +51,9 @@ type P2PSession struct {
 	bestRttMs  int64
 	lastRxUnix int64  // atomic unix millis
 	verified   uint32 // atomic: 1 only after two-way Host->Client->Host UDP PONG/ACK is confirmed!
+	mutedUntil int64  // atomic unix millis: circuit-breaker backoff if UDP experiences high RTT or loss
+	pliBurst   int
+	pliWinAt   int64
 
 	msgSeq   uint32
 	closed   uint32
@@ -122,14 +125,27 @@ func (p *P2PSession) IsActive() bool {
 	if atomic.LoadUint32(&p.closed) != 0 || atomic.LoadUint32(&p.verified) == 0 {
 		return false
 	}
+	nowMs := time.Now().UnixMilli()
+	if muted := atomic.LoadInt64(&p.mutedUntil); muted > nowMs {
+		return false
+	}
 	last := atomic.LoadInt64(&p.lastRxUnix)
-	if last == 0 || time.Now().UnixMilli()-last > 3200 {
+	if last == 0 || nowMs-last > 3200 {
 		return false
 	}
 	p.mu.RLock()
-	ok := p.bestAddr != nil
+	ok := p.bestAddr != nil && p.bestRttMs <= 120
 	p.mu.RUnlock()
 	return ok
+}
+
+func isCGNATorVPN(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	// 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale / ZeroTier virtual TUN)
+	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
 }
 
 func (p *P2PSession) ActiveMode() string {
@@ -179,7 +195,7 @@ func (p *P2PSession) gatherLocalAndStunCandidates() []P2PCandidate {
 				}
 				ip := ipNet.IP
 				if v4 := ip.To4(); v4 != nil {
-					if v4.IsLoopback() || strings.HasPrefix(v4.String(), "169.254.") {
+					if v4.IsLoopback() || strings.HasPrefix(v4.String(), "169.254.") || isCGNATorVPN(v4) {
 						continue
 					}
 					addCand(net.JoinHostPort(v4.String(), portStr), "LAN")
@@ -302,7 +318,7 @@ func (p *P2PSession) StartPunch(peerList []P2PCandidate) {
 			continue
 		}
 		ua, err := net.ResolveUDPAddr("udp", raw)
-		if err != nil || ua.Port <= 0 {
+		if err != nil || ua.Port <= 0 || isCGNATorVPN(ua.IP) {
 			continue
 		}
 		seen[raw] = true
@@ -480,8 +496,13 @@ func (p *P2PSession) readLoop() {
 					kind = string(buf[21 : 21+kl])
 				}
 			}
-			p.promotePeer(raddr, kind, rtt)
-			atomic.StoreUint32(&p.verified, 1)
+			// Circuit-breaker: if UDP path RTT spikes >140ms (e.g. slow overseas relay), step back cleanly to ABR TCP!
+			if rtt > 140 {
+				atomic.StoreInt64(&p.mutedUntil, time.Now().UnixMilli()+20_000)
+			} else {
+				p.promotePeer(raddr, kind, rtt)
+				atomic.StoreUint32(&p.verified, 1)
+			}
 
 		case udpTypeAck:
 			p.promotePeer(raddr, "", 0)
@@ -493,6 +514,20 @@ func (p *P2PSession) readLoop() {
 
 		case udpTypePLI:
 			atomic.StoreUint32(&p.verified, 1)
+			nowMs := time.Now().UnixMilli()
+			p.mu.Lock()
+			if nowMs-p.pliWinAt > 4000 {
+				p.pliWinAt = nowMs
+				p.pliBurst = 1
+			} else {
+				p.pliBurst++
+				if p.pliBurst >= 4 {
+					// Heavy UDP packet loss -> mute UDP for 25s and stream cleanly over ABR TCP WebSocket!
+					atomic.StoreInt64(&p.mutedUntil, nowMs+25_000)
+					p.pliBurst = 0
+				}
+			}
+			p.mu.Unlock()
 			if p.onPLI != nil {
 				p.onPLI()
 			}
