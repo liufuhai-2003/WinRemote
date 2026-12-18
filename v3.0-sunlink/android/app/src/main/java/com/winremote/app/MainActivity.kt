@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
 import android.widget.EditText
@@ -44,13 +45,13 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
-            text = "☀️ SunLink  v3.5"
+            text = "☀️ SunLink  v3.6"
             setTextColor(Color.WHITE)
             textSize = 22f
             paint.isFakeBoldText = true
         })
         titleCol.addView(TextView(this).apply {
-            text = "Fullsun 终极精修版 · 指纹解锁 / 虚拟鼠标 / 高清精修 / 零冲突左键 · ${HostStore.getDeviceName(this@MainActivity)}"
+            text = "Fullsun 旗舰版 · 熄屏不断网 / 长按拖拽修复 / 指纹自动解锁 · ${HostStore.getDeviceName(this@MainActivity)}"
             setTextColor(Color.parseColor("#FBBF24"))
             textSize = 12f
         })
@@ -122,6 +123,13 @@ class MainActivity : AppCompatActivity() {
                 paint.isFakeBoldText = true
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
+            if (host.winPassword.isNotBlank()) {
+                topRow.addView(TextView(this).apply {
+                    text = "🔐指纹解锁  "
+                    setTextColor(Color.parseColor("#FBBF24"))
+                    textSize = 11f
+                })
+            }
             if (host.deviceToken.isNotBlank()) {
                 topRow.addView(TextView(this).apply {
                     text = "已信任"
@@ -160,25 +168,33 @@ class MainActivity : AppCompatActivity() {
             hint = "地址（如：https://frp-use.com:56925）"
             setText(existing?.url ?: "")
         }
+        val pwInput = EditText(this).apply {
+            hint = "电脑 Windows 开机/锁屏密码（选填，用于指纹一键解锁）"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(existing?.winPassword ?: "")
+        }
         box.addView(nameInput)
         box.addView(urlInput)
+        box.addView(pwInput)
 
         val builder = AlertDialog.Builder(this)
-            .setTitle(if (existing == null) "添加电脑连接" else "编辑电脑连接")
+            .setTitle(if (existing == null) "添加电脑连接" else "编辑电脑连接与开机密码")
             .setView(box)
             .setPositiveButton("保存") { _, _ ->
                 val name = nameInput.text.toString().trim().ifBlank { "Windows 电脑" }
                 val rawUrl = urlInput.text.toString().trim()
+                val winPw = pwInput.text.toString()
                 if (rawUrl.isBlank()) {
                     Toast.makeText(this, "请填写连接地址", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
                 val norm = HostStore.normalizeUrl(rawUrl)
                 if (existing == null) {
-                    hosts.add(HostEntry(UUID.randomUUID().toString(), name, norm))
+                    hosts.add(HostEntry(UUID.randomUUID().toString(), name, norm, "", winPw))
                 } else {
                     existing.name = name
                     existing.url = norm
+                    existing.winPassword = winPw
                 }
                 HostStore.saveHosts(this, hosts)
                 refreshList()

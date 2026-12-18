@@ -120,7 +120,9 @@ func ClearSessionPowerState() {
 	userPrivacyActive = false
 	guardMu.Unlock()
 	SetPrivacyScreen(false)
-	setPersistentPowerState(ES_CONTINUOUS)
+	// Keep ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED (WITHOUT ES_DISPLAY_REQUIRED) even when 0 clients are connected:
+	// the monitor still turns off cleanly, while Windows 11 Modern Standby NEVER kills Wi-Fi / SakuraFrp!
+	setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
 }
 
 var (
@@ -274,8 +276,9 @@ func ExecutePowerAction(action string) {
 		setPersistentPowerState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
 		procSendNotifyMsgW.Call(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, ^uintptr(0)) // -1
 		NotifyRemoteInput()
-		MoveMouseRel(1, 0)
-		MoveMouseRel(-1, 0)
+		SendKey("shift", "up")
+		MoveMouseRel(2, 0)
+		MoveMouseRel(-2, 0)
 	}
 }
 

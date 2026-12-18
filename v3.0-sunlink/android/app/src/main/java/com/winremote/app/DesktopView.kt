@@ -11,6 +11,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.PointerIcon
 import android.view.View
@@ -107,6 +108,7 @@ class DesktopView(context: Context) : View(context) {
 
     init {
         setBackgroundColor(Color.parseColor("#020617"))
+        isClickable = true
         updatePointerIcon()
     }
 
@@ -265,13 +267,21 @@ class DesktopView(context: Context) : View(context) {
         return Pair(nx, ny)
     }
 
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+    private fun isPointerDeviceEvent(event: MotionEvent): Boolean {
         val tool = event.getToolType(0)
-        if (tool == MotionEvent.TOOL_TYPE_MOUSE || tool == MotionEvent.TOOL_TYPE_STYLUS) {
+        if (tool == MotionEvent.TOOL_TYPE_MOUSE || tool == MotionEvent.TOOL_TYPE_STYLUS) return true
+        if (event.isFromSource(InputDevice.SOURCE_MOUSE)) return true
+        if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD) && event.buttonState != 0) return true
+        if ((event.buttonState and (MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_TERTIARY)) != 0) return true
+        return false
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (isPointerDeviceEvent(event) || event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_HOVER_MOVE -> {
                     val now = System.currentTimeMillis()
-                    if (now - lastHoverSent >= 12) {
+                    if (now - lastHoverSent >= 10) {
                         lastHoverSent = now
                         toNorm(event.x, event.y)?.let { (nx, ny) ->
                             inputListener?.onMoveAbs(nx, ny)
@@ -298,8 +308,7 @@ class DesktopView(context: Context) : View(context) {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             inputListener?.onCanvasInteracted()
         }
-        val tool = event.getToolType(0)
-        if (tool == MotionEvent.TOOL_TYPE_MOUSE || tool == MotionEvent.TOOL_TYPE_STYLUS) {
+        if (activeMouseButton != null || isPointerDeviceEvent(event)) {
             return handleExternalMouseTouch(event)
         }
         return handleFingerTouch(event)

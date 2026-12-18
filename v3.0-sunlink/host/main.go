@@ -54,6 +54,8 @@ func main() {
 		}
 	}
 	go ensureFirewallRule()
+	// Hold system+network awake (display still allowed to sleep!) from startup so PC stays 100% connectable after screen-off
+	setPersistentPowerState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
 
 	if !*headless && !*serviceAgent && isServiceInstalled() {
 		msgPtr, _ := syscall.UTF16PtrFromString("SunLink 系统服务当前正在后台运行（支持锁屏远程输密码与开机自启）。\n\n• 点击 [是(Y)]：卸载系统服务并切回右下角托盘模式\n• 点击 [否(N)]：保持系统服务后台运行并关闭此窗口")

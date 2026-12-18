@@ -170,6 +170,8 @@ func (s *Server) handleAuthConnect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "无效请求"})
 		return
 	}
+	// Wake display immediately when a remote client initiates connection (even if screen was turned off!)
+	go ExecutePowerAction("wake_display")
 	res := s.auth.RequestConnect(
 		strings.TrimSpace(body.DeviceID),
 		strings.TrimSpace(body.DeviceName),
