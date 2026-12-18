@@ -259,11 +259,13 @@ class RemoteActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         isActivityForeground = false
-        // Only lock & darken PC when the tablet/phone screen actually turns OFF (power button / folio cover).
+        // Lock & darken PC when:
+        // 1) Tablet/phone screen actually turns OFF (power button / folio cover), OR
+        // 2) User is directly exiting RemoteActivity (Back key / X button).
         // Simply switching SunLink to background while screen stays on leaves the PC completely untouched!
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         val screenOff = pm != null && !pm.isInteractive
-        if (screenOff && syncScreenOff && !syncedOffBeforeResume && !isChangingConfigurations && !isFinishing) {
+        if ((screenOff || isFinishing) && syncScreenOff && !syncedOffBeforeResume && !isChangingConfigurations) {
             syncedOffBeforeResume = true
             sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off"))
         }
@@ -383,7 +385,8 @@ class RemoteActivity : AppCompatActivity() {
 
         topRow.addView(desktopToolsGroup)
         topRow.addView(makeChip("✕", "#7F1D1D") {
-            if (syncScreenOff) {
+            if (syncScreenOff && !syncedOffBeforeResume) {
+                syncedOffBeforeResume = true
                 sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off"))
                 ui.postDelayed({ finish() }, 120L)
             } else {
@@ -1370,39 +1373,106 @@ class RemoteActivity : AppCompatActivity() {
 
     // --- Settings & Clipboard Dialogs ---
     private fun openSettingsDialog() {
-        val items = mutableListOf<String>()
-        items.add("⚡ 超清原画 60帧 (100%原生 / 5.0Mbps)")
-        items.add("🚀 均衡高清 45帧 (85%缩放 / 2.5Mbps·默认)")
-        items.add("🌐 省流极速 30帧 (70%缩放 / 1.4Mbps)")
-        items.add("🔒 同步熄屏自动锁屏：${if (syncScreenOff) "已开启（平板熄屏电脑自动Win+L锁屏）" else "已关闭"}")
-        val hasPw = HostStore.getWinPassword(this, hostId).isNotEmpty()
-        items.add("🔐 电脑开机密码（指纹解锁）：${if (hasPw) "已保存（点击修改）" else "未设置（点击设置）"}")
-        for ((id, name) in monitors) {
-            items.add("切换显示器：$name [$id]")
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setBackgroundColor(Color.parseColor("#0F172A"))
         }
-        AlertDialog.Builder(this)
-            .setTitle("画质、锁屏与显示器设置")
-            .setItems(items.toTypedArray()) { _, which ->
-                when (which) {
-                    0 -> { useH264 = true; videoSurfaceView.visibility = View.VISIBLE; scale = 1.00; bitrateKbps = 5000; fps = 60 }
-                    1 -> { useH264 = true; videoSurfaceView.visibility = View.VISIBLE; scale = 0.85; bitrateKbps = 2500; fps = 45 }
-                    2 -> { useH264 = true; videoSurfaceView.visibility = View.VISIBLE; scale = 0.70; bitrateKbps = 1400; fps = 30 }
-                    3 -> {
-                        syncScreenOff = !syncScreenOff
-                        toast(if (syncScreenOff) "已开启同步熄屏自动锁屏" else "已关闭同步熄屏")
-                    }
-                    4 -> {
-                        promptSaveWinPassword()
-                        return@setItems
-                    }
-                    else -> {
-                        val mIdx = which - 5
-                        if (mIdx in monitors.indices) monitorId = monitors[mIdx].first
-                    }
+        scroll.addView(box)
+
+        lateinit var dlg: AlertDialog
+
+        fun addSectionTitle(title: String) {
+            box.addView(TextView(this).apply {
+                text = title
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(4), dp(8), dp(4), dp(4))
+            })
+        }
+
+        fun addOptionRow(label: String, selected: Boolean, accentHex: String = "#1D4ED8", onClick: () -> Unit) {
+            val tv = TextView(this).apply {
+                text = if (selected) "✅ $label" else "　 $label"
+                setTextColor(Color.WHITE)
+                textSize = 14f
+                setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                setPadding(dp(12), dp(11), dp(12), dp(11))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (selected) accentHex else "#1E293B"))
+                    cornerRadius = dp(8).toFloat()
+                    if (selected) setStroke(dp(1), Color.parseColor("#60A5FA"))
                 }
-                sendDesktopConfig()
-                focusImeProxy()
-            }.setOnDismissListener { focusImeProxy() }.show()
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+                setOnClickListener {
+                    dlg.dismiss()
+                    onClick()
+                }
+            }
+            box.addView(tv)
+        }
+
+        val isUltra = (fps >= 55 && scale >= 0.95)
+        val isLow = (fps <= 35 && scale <= 0.75)
+        val isBalanced = !isUltra && !isLow
+
+        addSectionTitle("画质与帧率预设")
+        addOptionRow("⚡ 超清原画 60帧 (100%原生 / 5.0Mbps)${if (isUltra) "  【当前】" else ""}", isUltra) {
+            useH264 = true; videoSurfaceView.visibility = View.VISIBLE; scale = 1.00; bitrateKbps = 5000; fps = 60
+            sendDesktopConfig(); focusImeProxy()
+        }
+        addOptionRow("🚀 均衡高清 45帧 (85%缩放 / 2.5Mbps)${if (isBalanced) "  【当前】" else ""}", isBalanced) {
+            useH264 = true; videoSurfaceView.visibility = View.VISIBLE; scale = 0.85; bitrateKbps = 2500; fps = 45
+            sendDesktopConfig(); focusImeProxy()
+        }
+        addOptionRow("🌐 省流极速 30帧 (70%缩放 / 1.4Mbps)${if (isLow) "  【当前】" else ""}", isLow) {
+            useH264 = true; videoSurfaceView.visibility = View.VISIBLE; scale = 0.70; bitrateKbps = 1400; fps = 30
+            sendDesktopConfig(); focusImeProxy()
+        }
+
+        addSectionTitle("锁屏与安全")
+        addOptionRow(
+            "🔒 同步熄屏与退出自动锁屏：${if (syncScreenOff) "已开启（切后台不锁）" else "已关闭"}",
+            syncScreenOff,
+            "#065F46"
+        ) {
+            syncScreenOff = !syncScreenOff
+            toast(if (syncScreenOff) "已开启同步熄屏与退出自动锁屏" else "已关闭同步熄屏自动锁屏")
+            focusImeProxy()
+        }
+        val hasPw = HostStore.getWinPassword(this, hostId).isNotEmpty()
+        addOptionRow(
+            "🔐 电脑开机密码（指纹解锁）：${if (hasPw) "已保存（点击修改）" else "未设置（点击设置）"}",
+            hasPw,
+            "#065F46"
+        ) {
+            promptSaveWinPassword()
+        }
+
+        if (monitors.isNotEmpty()) {
+            addSectionTitle("显示器切换")
+            for ((id, name) in monitors) {
+                val cur = (monitorId == id)
+                addOptionRow("🖥️ $name [$id]${if (cur) "  【当前】" else ""}", cur) {
+                    monitorId = id
+                    sendDesktopConfig()
+                    focusImeProxy()
+                }
+            }
+        }
+
+        dlg = AlertDialog.Builder(this)
+            .setTitle("⚙️ 画质、锁屏与显示器设置")
+            .setView(scroll)
+            .setNegativeButton("关闭", null)
+            .setOnDismissListener { focusImeProxy() }
+            .create()
+        dlg.show()
     }
 
     private fun openClipboardDialog() {
@@ -1703,6 +1773,11 @@ class RemoteActivity : AppCompatActivity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
+        if (syncScreenOff && !syncedOffBeforeResume && !isChangingConfigurations && desktopWs != null) {
+            syncedOffBeforeResume = true
+            sendDesktopJson(JSONObject().put("type", "power").put("action", "sync_off"))
+            try { Thread.sleep(60L) } catch (_: Exception) {}
+        }
         destroyed = true
         try { unregisterReceiver(screenOffReceiver) } catch (_: Exception) {}
         ui.removeCallbacks(hudTicker)

@@ -15,7 +15,7 @@ import (
 
 const (
 	DefaultPort = 8765
-	AppVersion  = "3.6.2"
+	AppVersion  = "3.6.3"
 	AutoRunKey  = `Software\Microsoft\Windows\CurrentVersion\Run`
 	AutoRunName = "FullsunSunLinkHost"
 )

@@ -379,6 +379,7 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 	s.auth.RegisterConn(sess.SessionToken, conn)
 	defer func() {
 		s.auth.UnregisterConn(sess.SessionToken, conn)
+		SetUserPrivacyScreen(false)
 		ClearSessionPowerState()
 		ReleaseVideoCodecs()
 		ReleaseAllInputs()
@@ -521,20 +522,12 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Zero-latency streaming goroutine (pinned to ONE OS thread so WinSta0\Default <-> Winlogon never fails!)
+	// Zero-latency streaming supervisor: spawns a BRAND-NEW OS thread whenever the Windows desktop
+	// switches (Default <-> Winlogon) or BitBlt fails, so SetThreadDesktop NEVER hits ERROR_BUSY!
 	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-
-		cap := NewScreenCapturer()
-		defer cap.Release()
 		defer ReleaseVideoCodecs()
 
 		lastPing := time.Now()
-		var lastFrameHash uint32
-		hasLastFrame := false
-		lastMotionAt := time.Now()
-		polishPending := false
 		lastCodec := ""
 		wasUdpActive := false
 		lastModeSent := ""
@@ -548,99 +541,155 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			default:
 			}
 
-			ps := getP2P()
-			udpActive := ps != nil && ps.IsActive()
-			curMode := "WS"
-			if udpActive {
-				curMode = ps.ActiveMode()
-			}
-
-			cfgMu.Lock()
-			mID, sc, q, f, br, cod, p, ff := monitorID, scale, quality, fps, bitrateKbps, codec, paused, forceFull
-			forceFull = false
-			cfgMu.Unlock()
-
-			if udpActive != wasUdpActive || curMode != lastModeSent {
-				wasUdpActive = udpActive
-				lastModeSent = curMode
-				ff = true
-				hasLastFrame = false
-				_ = safeWriteJSON(map[string]any{
-					"type":   "p2p_status",
-					"active": udpActive,
-					"mode":   curMode,
-				})
-			}
-
-			if cod != lastCodec {
-				ff = true
-				hasLastFrame = false
-				lastCodec = cod
-			}
-
-			if p {
-				if time.Since(lastPing) >= 5*time.Second {
-					lastPing = time.Now()
-					if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
-						return
-					}
+			workerDone := make(chan bool, 1)
+			go func() {
+				// LockOSThread WITHOUT UnlockOSThread on exit: when desktop switches, Go terminates
+				// this OS thread so the next worker gets a 100% fresh OS thread with zero stale GDI state!
+				runtime.LockOSThread()
+				myDesk := ""
+				if isServiceAgent {
+					myDesk, _ = syncThreadToInputDesktop()
 				}
-				time.Sleep(150 * time.Millisecond)
-				continue
-			}
 
-			// Over TCP WebSocket (e.g. SakuraFrp), dynamically adapt in-flight window & bitrate to RTT
-			// so latency NEVER builds up into TCP bufferbloat!
-			curRtt := atomic.LoadInt64(&clientRttMs)
-			maxWin := uint16(3)
-			if udpActive {
-				maxWin = 6
-			} else if curRtt > 90 {
-				maxWin = 2
-			}
-			if atomic.LoadUint32(&hasClientAck) != 0 {
-				curSent := uint16(atomic.LoadUint32(&sentSeq))
-				curAck := uint16(atomic.LoadUint32(&ackedSeq))
-				if uint16(curSent-curAck) >= maxWin {
+				cap := NewScreenCapturer()
+				defer cap.Release()
+
+				var lastFrameHash uint32
+				hasLastFrame := false
+				lastMotionAt := time.Now()
+				polishPending := false
+				needInitialKey := true
+				consecCapErr := 0
+
+				for {
 					select {
-					case <-ackSignal:
-					case <-time.After(65 * time.Millisecond):
-						atomic.StoreUint32(&ackedSeq, uint32(curSent))
 					case <-stopCh:
+						workerDone <- true
 						return
+					default:
 					}
-				}
-			}
 
-			t0 := time.Now()
-			tCap := nowMicros()
-			bgra, srcW, srcH, frameHash, deskSwitched, capErr := cap.CaptureRawBGRA(mID)
-			capTenths := clampTenthsMs(nowMicros() - tCap)
-			if capErr != nil {
-				time.Sleep(80 * time.Millisecond)
-				continue
-			}
-			if deskSwitched {
-				ff = true
-				hasLastFrame = false
-			}
-
-			isPolishFrame := false
-			if !ff && hasLastFrame && frameHash == lastFrameHash {
-				if polishPending && cod == "h264" && time.Since(lastMotionAt) >= 180*time.Millisecond {
-					isPolishFrame = true
-					polishPending = false
-				} else {
-					if time.Since(lastPing) >= 5*time.Second {
-						lastPing = time.Now()
-						if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+					if isServiceAgent {
+						activeDesk := getActiveInputDesktopName()
+						if activeDesk != "" && myDesk != "" && activeDesk != myDesk {
+							workerDone <- false
 							return
 						}
 					}
-					time.Sleep(12 * time.Millisecond)
-					continue
-				}
-			}
+
+					ps := getP2P()
+					udpActive := ps != nil && ps.IsActive()
+					curMode := "WS"
+					if udpActive {
+						curMode = ps.ActiveMode()
+					}
+
+					cfgMu.Lock()
+					mID, sc, q, f, br, cod, p, ff := monitorID, scale, quality, fps, bitrateKbps, codec, paused, forceFull
+					forceFull = false
+					cfgMu.Unlock()
+
+					if needInitialKey {
+						ff = true
+						hasLastFrame = false
+						needInitialKey = false
+					}
+
+					if udpActive != wasUdpActive || curMode != lastModeSent {
+						wasUdpActive = udpActive
+						lastModeSent = curMode
+						ff = true
+						hasLastFrame = false
+						_ = safeWriteJSON(map[string]any{
+							"type":   "p2p_status",
+							"active": udpActive,
+							"mode":   curMode,
+						})
+					}
+
+					if cod != lastCodec {
+						ff = true
+						hasLastFrame = false
+						lastCodec = cod
+					}
+
+					if p {
+						if time.Since(lastPing) >= 4*time.Second {
+							lastPing = time.Now()
+							if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+								workerDone <- true
+								return
+							}
+						}
+						time.Sleep(150 * time.Millisecond)
+						continue
+					}
+
+					// Over TCP WebSocket (e.g. SakuraFrp), dynamically adapt in-flight window & bitrate to RTT
+					// so latency NEVER builds up into TCP bufferbloat!
+					curRtt := atomic.LoadInt64(&clientRttMs)
+					maxWin := uint16(3)
+					if udpActive {
+						maxWin = 6
+					} else if curRtt > 90 {
+						maxWin = 2
+					}
+					if atomic.LoadUint32(&hasClientAck) != 0 {
+						curSent := uint16(atomic.LoadUint32(&sentSeq))
+						curAck := uint16(atomic.LoadUint32(&ackedSeq))
+						if uint16(curSent-curAck) >= maxWin {
+							select {
+							case <-ackSignal:
+							case <-time.After(65 * time.Millisecond):
+								atomic.StoreUint32(&ackedSeq, uint32(curSent))
+							case <-stopCh:
+								workerDone <- true
+								return
+							}
+						}
+					}
+
+					t0 := time.Now()
+					tCap := nowMicros()
+					bgra, srcW, srcH, frameHash, capErr := cap.CaptureRawBGRA(mID)
+					capTenths := clampTenthsMs(nowMicros() - tCap)
+					if capErr != nil {
+						consecCapErr++
+						// CRITICAL: Keep heartbeat alive even if capture briefly fails during Win+L!
+						if time.Since(lastPing) >= 4*time.Second {
+							lastPing = time.Now()
+							if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+								workerDone <- true
+								return
+							}
+						}
+						if isServiceAgent && consecCapErr >= 2 {
+							time.Sleep(50 * time.Millisecond)
+							workerDone <- false
+							return
+						}
+						time.Sleep(60 * time.Millisecond)
+						continue
+					}
+					consecCapErr = 0
+
+					isPolishFrame := false
+					if !ff && hasLastFrame && frameHash == lastFrameHash {
+						if polishPending && cod == "h264" && time.Since(lastMotionAt) >= 180*time.Millisecond {
+							isPolishFrame = true
+							polishPending = false
+						} else {
+							if time.Since(lastPing) >= 4*time.Second {
+								lastPing = time.Now()
+								if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+									workerDone <- true
+									return
+								}
+							}
+							time.Sleep(12 * time.Millisecond)
+							continue
+						}
+					}
 
 			if sc < 0.25 {
 				sc = 0.25
@@ -710,9 +759,10 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 
 			if err != nil || pkt == nil {
 				atomic.AddUint32(&sentSeq, ^uint32(0)) // roll back unused seq
-				if time.Since(lastPing) >= 5*time.Second {
+				if time.Since(lastPing) >= 4*time.Second {
 					lastPing = time.Now()
 					if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+						workerDone <- true
 						return
 					}
 				}
@@ -725,6 +775,7 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 				hasLastFrame = true
 				tSend := time.Now()
 				if err := sendMediaBin(pkt); err != nil {
+					workerDone <- true
 					return
 				}
 				if !udpActive && time.Since(tSend) > 30*time.Millisecond && abrKbps > 900 {
@@ -734,9 +785,10 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 					}
 					lastAbrUp = time.Now()
 				}
-				if time.Since(lastPing) >= 5*time.Second {
+				if time.Since(lastPing) >= 4*time.Second {
 					lastPing = time.Now()
 					if err := safeWriteJSON(map[string]any{"type": "ping"}); err != nil {
+						workerDone <- true
 						return
 					}
 				}
@@ -751,6 +803,13 @@ func (s *Server) handleWSDesktop(w http.ResponseWriter, r *http.Request) {
 			if elapsed := time.Since(t0); elapsed < interval {
 				time.Sleep(interval - elapsed)
 			}
+				}
+			}()
+
+			if shouldStop := <-workerDone; shouldStop {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
 		}
 	}()
 

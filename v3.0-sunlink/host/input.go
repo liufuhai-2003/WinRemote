@@ -2,7 +2,6 @@ package main
 
 import (
 	"math"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -82,16 +81,13 @@ func sendInputs(inputs []winInput) {
 	if len(inputs) == 0 {
 		return
 	}
-	if isServiceAgent {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		syncThreadToInputDesktop()
-	}
-	_, _, _ = procSendInput.Call(
-		uintptr(len(inputs)),
-		uintptr(unsafe.Pointer(&inputs[0])),
-		unsafe.Sizeof(inputs[0]),
-	)
+	runOnInputDesktop(func() {
+		_, _, _ = procSendInput.Call(
+			uintptr(len(inputs)),
+			uintptr(unsafe.Pointer(&inputs[0])),
+			unsafe.Sizeof(inputs[0]),
+		)
+	})
 }
 
 func MoveMouseAbs(nx, ny float64, monitorID int) {
@@ -447,7 +443,7 @@ func SendUnicodeText(text string) {
 }
 
 // SendPhysicalPasswordText injects real virtual-key + scan-code strokes (with Shift for uppercase/symbols)
-// so Windows 11 Hello PIN and LogonUI Password boxes accept every character 100% reliably.
+// at a steady cadence so Windows 11 Hello PIN and LogonUI Password boxes never drop a single digit.
 func SendPhysicalPasswordText(text string) {
 	for _, r := range text {
 		if r >= 0x20 && r <= 0x7E {
@@ -457,21 +453,21 @@ func SendPhysicalPasswordText(text string) {
 				shift := (res & 0x0100) != 0
 				if shift {
 					sendInputs([]winInput{vkInput(0xA0, false)})
-					time.Sleep(10 * time.Millisecond)
+					time.Sleep(18 * time.Millisecond)
 				}
 				sendInputs([]winInput{vkInput(vk, false)})
-				time.Sleep(15 * time.Millisecond)
+				time.Sleep(24 * time.Millisecond)
 				sendInputs([]winInput{vkInput(vk, true)})
 				if shift {
-					time.Sleep(10 * time.Millisecond)
+					time.Sleep(18 * time.Millisecond)
 					sendInputs([]winInput{vkInput(0xA0, true)})
 				}
-				time.Sleep(25 * time.Millisecond)
+				time.Sleep(65 * time.Millisecond)
 				continue
 			}
 		}
 		SendUnicodeText(string(r))
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(65 * time.Millisecond)
 	}
 }
 

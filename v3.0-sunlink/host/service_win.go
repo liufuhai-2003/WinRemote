@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -41,38 +42,94 @@ func getDesktopName(hDesk uintptr) string {
 	return syscall.UTF16ToString(buf[:])
 }
 
-// syncThreadToInputDesktop attaches the calling OS-locked thread to the currently active
-// Windows desktop (WinSta0\Default or WinSta0\Winlogon when running under LocalSystem Service).
-func syncThreadToInputDesktop() {
-	hDesk, _, _ := procOpenInputDesktop.Call(0, 0, DESKTOP_ALL_ACCESS)
-	if hDesk != 0 {
-		procSetThreadDesktop.Call(hDesk)
-		procCloseDesktop.Call(hDesk)
-	}
-}
-
-// syncCaptureDesktopIfChanged checks whether the active Windows desktop switched (e.g. Default <-> Winlogon).
-// Only when the desktop actually changes does it invoke beforeSwitch (to free GDI handles so SetThreadDesktop
-// NEVER fails with ERROR_BUSY!) and attach the pinned capture thread to the new desktop.
-func syncCaptureDesktopIfChanged(curName *string, beforeSwitch func()) bool {
+// getActiveInputDesktopName queries the currently active Windows input desktop name
+// ("Default", "Winlogon", etc.) WITHOUT calling SetThreadDesktop.
+func getActiveInputDesktopName() string {
 	hDesk, _, _ := procOpenInputDesktop.Call(0, 0, DESKTOP_ALL_ACCESS)
 	if hDesk == 0 {
-		return false
+		return ""
 	}
-	defer procCloseDesktop.Call(hDesk)
-
 	name := getDesktopName(hDesk)
-	if name != "" && name == *curName {
-		return false
+	procCloseDesktop.Call(hDesk)
+	return name
+}
+
+// syncThreadToInputDesktop attaches a fresh OS-locked thread to the currently active
+// Windows desktop (WinSta0\Default or WinSta0\Winlogon when running under LocalSystem Service).
+func syncThreadToInputDesktop() (string, bool) {
+	hDesk, _, _ := procOpenInputDesktop.Call(0, 0, DESKTOP_ALL_ACCESS)
+	if hDesk == 0 {
+		return "", false
 	}
-	if beforeSwitch != nil {
-		beforeSwitch()
+	name := getDesktopName(hDesk)
+	r, _, _ := procSetThreadDesktop.Call(hDesk)
+	procCloseDesktop.Call(hDesk)
+	return name, r != 0
+}
+
+type inputDesktopJob struct {
+	fn   func()
+	done chan struct{}
+}
+
+var (
+	inputDeskOnce sync.Once
+	inputDeskCh   chan inputDesktopJob
+)
+
+// runOnInputDesktop executes fn on a dedicated OS thread attached to the currently active
+// Windows desktop (Default or Winlogon). Whenever the active desktop changes, the previous
+// OS thread terminates cleanly (without UnlockOSThread) and a brand-new OS thread attaches
+// to the new desktop, guaranteeing SetThreadDesktop NEVER fails with ERROR_BUSY.
+func runOnInputDesktop(fn func()) {
+	if !isServiceAgent {
+		fn()
+		return
 	}
-	if r, _, _ := procSetThreadDesktop.Call(hDesk); r != 0 {
-		*curName = name
-		return true
-	}
-	return false
+	inputDeskOnce.Do(func() {
+		inputDeskCh = make(chan inputDesktopJob, 64)
+		go func() {
+			for {
+				firstJob, ok := <-inputDeskCh
+				if !ok {
+					return
+				}
+				// Spawn a fresh OS thread for the current desktop; when the desktop switches,
+				// it exits WITHOUT calling UnlockOSThread so Go destroys the tainted OS thread.
+				workerDone := make(chan struct{})
+				go func(initial inputDesktopJob) {
+					defer close(workerDone)
+					runtime.LockOSThread()
+					curDesk, _ := syncThreadToInputDesktop()
+					initial.fn()
+					close(initial.done)
+
+					for {
+						job, ok := <-inputDeskCh
+						if !ok {
+							return
+						}
+						activeDesk := getActiveInputDesktopName()
+						if activeDesk != "" && activeDesk != curDesk {
+							// Desktop switched (e.g. Default <-> Winlogon): re-queue job to a brand-new OS thread!
+							go func(j inputDesktopJob) {
+								runOnInputDesktop(j.fn)
+								close(j.done)
+							}(job)
+							return
+						}
+						job.fn()
+						close(job.done)
+					}
+				}(firstJob)
+				<-workerDone
+			}
+		}()
+	})
+
+	done := make(chan struct{})
+	inputDeskCh <- inputDesktopJob{fn: fn, done: done}
+	<-done
 }
 
 func isServiceInstalled() bool {

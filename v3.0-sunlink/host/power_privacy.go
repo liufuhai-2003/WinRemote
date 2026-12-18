@@ -30,12 +30,18 @@ const (
 	ES_AWAYMODE_REQUIRED = 0x00000040
 	ES_CONTINUOUS        = 0x80000000
 	WM_CLOSE             = 0x0010
+	SW_SHOWNOACTIVATE    = 4
+	SWP_NOACTIVATE       = 0x0010
+	SWP_SHOWWINDOW       = 0x0040
 )
 
 var (
-	procSetLayeredAttr  = modUser32.NewProc("SetLayeredWindowAttributes")
-	procSetDisplayAffin = modUser32.NewProc("SetWindowDisplayAffinity")
-	procPostMessageW    = modUser32.NewProc("PostMessageW")
+	procSetLayeredAttr   = modUser32.NewProc("SetLayeredWindowAttributes")
+	procSetDisplayAffin  = modUser32.NewProc("SetWindowDisplayAffinity")
+	procShowWindowPriv   = modUser32.NewProc("ShowWindow")
+	procSetWindowPosPriv = modUser32.NewProc("SetWindowPos")
+	procUpdateWindowPriv = modUser32.NewProc("UpdateWindow")
+	procPostMessageW     = modUser32.NewProc("PostMessageW")
 	procSendNotifyMsgW  = modUser32.NewProc("SendNotifyMessageW")
 	procLockWorkStation = modUser32.NewProc("LockWorkStation")
 	procGetLastInput    = modUser32.NewProc("GetLastInputInfo")
@@ -156,7 +162,6 @@ func ClearSessionPowerState() {
 var (
 	privacyMu   sync.Mutex
 	privacyHwnd uintptr
-	privacyReg  bool
 )
 
 // SetPrivacyScreen toggles a pure-black click-through overlay over all physical monitors
@@ -179,22 +184,21 @@ func SetPrivacyScreen(enable bool) {
 	ready := make(chan struct{})
 	go func() {
 		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
+		if isServiceAgent {
+			syncThreadToInputDesktop()
+		}
 
 		hInst, _, _ := procGetModuleHandleW.Call(0)
 		clsName, _ := syscall.UTF16PtrFromString("SunLinkPrivacyOverlayClass")
-		if !privacyReg {
-			blackBrush, _, _ := procGetStockObject.Call(BLACK_BRUSH)
-			wc := wndClassExW{
-				cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-				lpfnWndProc:   syscall.NewCallback(privacyWndProc),
-				hInstance:     hInst,
-				hbrBackground: blackBrush,
-				lpszClassName: clsName,
-			}
-			procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
-			privacyReg = true
+		blackBrush, _, _ := procGetStockObject.Call(BLACK_BRUSH)
+		wc := wndClassExW{
+			cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+			lpfnWndProc:   syscall.NewCallback(privacyWndProc),
+			hInstance:     hInst,
+			hbrBackground: blackBrush,
+			lpszClassName: clsName,
 		}
+		procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
 		vx := getSystemMetric(SM_XVIRTUALSCREEN)
 		vy := getSystemMetric(SM_YVIRTUALSCREEN)
@@ -224,6 +228,11 @@ func SetPrivacyScreen(enable bool) {
 			procSetLayeredAttr.Call(hwnd, 0, 255, LWA_ALPHA)
 			// Exclude this black overlay from screen capture (Windows 10 2004+ / Windows 11)
 			procSetDisplayAffin.Call(hwnd, WDA_EXCLUDECAPTURE)
+			// Force immediate topmost paint on the very first click
+			hwndTopmost := ^uintptr(0) // HWND_TOPMOST (-1)
+			procSetWindowPosPriv.Call(hwnd, hwndTopmost, uintptr(int32(vx)), uintptr(int32(vy)), uintptr(int32(vw)), uintptr(int32(vh)), SWP_SHOWWINDOW|SWP_NOACTIVATE)
+			procShowWindowPriv.Call(hwnd, SW_SHOWNOACTIVATE)
+			procUpdateWindowPriv.Call(hwnd)
 		}
 		privacyHwnd = hwnd
 		privacyMu.Unlock()
@@ -261,9 +270,8 @@ func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 
 func lockWindowsInteractive() {
 	go func() {
+		runtime.LockOSThread()
 		if isServiceAgent {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
 			syncThreadToInputDesktop()
 		}
 		r, _, _ := procLockWorkStation.Call()
@@ -342,14 +350,20 @@ func UnlockWithPassword(password string) {
 	}
 	go func() {
 		ExecutePowerAction("wake_display")
-		time.Sleep(300 * time.Millisecond)
-		// Clicking screen center dismisses Windows 11 LockApp curtain 100% reliably (unlike Space alone!)
+		time.Sleep(350 * time.Millisecond)
+		// Clicking screen center dismisses Windows 11 LockApp curtain 100% reliably
 		MoveMouseAbs(0.5, 0.5, 0)
-		time.Sleep(60 * time.Millisecond)
+		time.Sleep(70 * time.Millisecond)
 		MouseButton("left", "click")
-		time.Sleep(750 * time.Millisecond)
+		// Wait generously for Win11 LockApp slide-up animation & LogonUI password/PIN box focus
+		time.Sleep(1350 * time.Millisecond)
+		// Clear any stray character before typing the full password at a steady zero-drop pace
+		SendHotkey([]string{"ctrl", "a"})
+		time.Sleep(50 * time.Millisecond)
+		SendKey("backspace", "press")
+		time.Sleep(80 * time.Millisecond)
 		SendPhysicalPasswordText(password)
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(250 * time.Millisecond)
 		SendKey("enter", "press")
 	}()
 }
